@@ -1004,7 +1004,10 @@ func TestHandlersRecordStatus(t *testing.T) {
 		clientClosed bool
 		// handler overrides the real handler, if set.
 		handler func(context.Context, *HandlerOptions, *log, http.ResponseWriter, *http.Request) (int, []attribute.KeyValue, error)
-		want    int
+		// wantPanic is true if the handler is expected to panic. In this case,
+		// net/http aborts the connection and the client receives no response.
+		wantPanic bool
+		want      int
 	}{
 		{
 			descr:  "add-chain-ok",
@@ -1067,6 +1070,17 @@ func TestHandlersRecordStatus(t *testing.T) {
 			},
 			want: http.StatusInternalServerError,
 		},
+		{
+			// No real handler does this: it guards against misbehaving handlers.
+			descr:  "panic",
+			method: http.MethodPost,
+			path:   rfc6962.AddChainPath,
+			handler: func(context.Context, *HandlerOptions, *log, http.ResponseWriter, *http.Request) (int, []attribute.KeyValue, error) {
+				panic("boom")
+			},
+			wantPanic: true,
+			want:      http.StatusInternalServerError,
+		},
 	} {
 		t.Run(test.descr, func(t *testing.T) {
 			log, _ := setupTestLog(t, true)
@@ -1097,10 +1111,17 @@ func TestHandlersRecordStatus(t *testing.T) {
 			w := httptest.NewRecorder()
 
 			rspBefore, durBefore := httpMetricCounts(t, handler.name, test.want)
-			handler.ServeHTTP(w, req)
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				handler.ServeHTTP(w, req)
+			}()
 			rspAfter, durAfter := httpMetricCounts(t, handler.name, test.want)
 
-			if got := w.Code; got != test.want {
+			if gotPanic != nil != test.wantPanic {
+				t.Errorf("ServeHTTP() panic=%v, want panic: %t", gotPanic, test.wantPanic)
+			}
+			if got := w.Code; !test.wantPanic && got != test.want {
 				t.Errorf("ServeHTTP() status=%d, want %d, body: %q", got, test.want, w.Body.String())
 			}
 			if diff := cmp.Diff([]int{test.want}, rl.statuses); diff != "" {
