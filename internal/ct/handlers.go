@@ -238,7 +238,15 @@ func (a appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.WarnContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
 		}
 		span.RecordError(err)
-		a.opts.sendHTTPError(w, statusCode, err)
+
+		errorBody := http.StatusText(statusCode)
+		if statusCode == ClientClosedRequestStatus {
+			errorBody = ClientClosedRequestStatusText
+		}
+		if !a.opts.MaskInternalErrors || statusCode != http.StatusInternalServerError {
+			errorBody += fmt.Sprintf("\n%v", err)
+		}
+		http.Error(w, errorBody, statusCode)
 	}
 }
 
@@ -373,20 +381,6 @@ func NewPathHandlers(ctx context.Context, opts *HandlerOptions, log *log) pathHa
 	}
 
 	return ph
-}
-
-// sendHTTPError generates a custom error page to give more information on why something didn't work
-func (opts *HandlerOptions) sendHTTPError(w http.ResponseWriter, statusCode int, err error) {
-	var errorBody string
-	if statusCode == ClientClosedRequestStatus {
-		errorBody = ClientClosedRequestStatusText
-	} else {
-		errorBody = http.StatusText(statusCode)
-	}
-	if !opts.MaskInternalErrors || statusCode != http.StatusInternalServerError {
-		errorBody += fmt.Sprintf("\n%v", err)
-	}
-	http.Error(w, errorBody, statusCode)
 }
 
 // bufferPool holds a pool of bytes.Buffer instances which can be reused across requests to avoid allocs.
