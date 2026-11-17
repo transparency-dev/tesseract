@@ -1061,6 +1061,28 @@ func TestHandlersRecordStatus(t *testing.T) {
 			want:     http.StatusInternalServerError,
 		},
 		{
+			// The handler failed because of a cancellation which doesn't come from
+			// the request, e.g. one of the server's own contexts.
+			descr:  "internal-cancellation",
+			method: http.MethodPost,
+			path:   rfc6962.AddChainPath,
+			handler: func(context.Context, *HandlerOptions, *log, http.ResponseWriter, *http.Request) (int, []attribute.KeyValue, error) {
+				return http.StatusInternalServerError, nil, fmt.Errorf("internal: %w", context.Canceled)
+			},
+			want: http.StatusInternalServerError,
+		},
+		{
+			// The client closed the connection, but the handler failed for another reason.
+			descr:  "client-closed-unrelated-error",
+			method: http.MethodPost,
+			path:   rfc6962.AddChainPath,
+			handler: func(context.Context, *HandlerOptions, *log, http.ResponseWriter, *http.Request) (int, []attribute.KeyValue, error) {
+				return http.StatusInternalServerError, nil, fmt.Errorf("storage failure")
+			},
+			clientClosed: true,
+			want:         http.StatusInternalServerError,
+		},
+		{
 			// No real handler does this: it guards against misbehaving handlers.
 			descr:  "non-200-without-error",
 			method: http.MethodPost,

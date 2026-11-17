@@ -282,8 +282,15 @@ func (a appHandler) serveHTTP(ctx context.Context, w http.ResponseWriter, r *htt
 
 	statusCode, hattrs, err := a.handler(ctx, a.opts, a.log, w, r)
 	switch {
-	case err != nil && errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled):
-		// The client closed the connection while the request was being processed.
+	// Report requests that failed because the client closed the connection as
+	// such. net/http cancels r.Context() when the client closes the connection,
+	// and this propagates down to ctx. Check that:
+	//   - err is due to a cancellation. If ctx's deadline was exceeded instead,
+	//     err is context.DeadlineExceeded (and r.Context().Err() stays nil), a
+	//     server side failure.
+	//   - the cancellation comes from r.Context(), not from another context,
+	//     e.g. one cancelled when the server shuts down.
+	case errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled):
 		return ClientClosedRequestStatus, hattrs, fmt.Errorf("client closed the connection: %w", err)
 	case err != nil:
 		return statusCode, hattrs, err
