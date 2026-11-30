@@ -4,7 +4,7 @@ variable "project_id" {
 }
 
 variable "logs" {
-  description = "Map of log names to regions."
+  description = "Map of log names to per-log load balancer and backend configurations."
   type = map(object({
     // Region in which the backends are
     region = string
@@ -36,9 +36,12 @@ variable "logs" {
 
   validation {
     condition = alltrue([
-      for name, v in var.logs : v.backend_type == "mig" || length("tesseract-lb-http-backend-${name}-cloudrun-backend") <= 63
+      for name, v in var.logs : v.backend_type == "mig" || (
+        length("tesseract-lb-http-backend-${name}-cloudrun-backend") <= 63 &&
+        length("${coalesce(v.cloudrun_service_name, name)}-cloudrun-neg") <= 63
+      )
     ])
-    error_message = "Cloud Run backend service name \"tesseract-lb-http-backend-<log>-cloudrun-backend\" must be at most 63 characters."
+    error_message = "Cloud Run backend service name and Serverless NEG name must each be at most 63 characters."
   }
 }
 

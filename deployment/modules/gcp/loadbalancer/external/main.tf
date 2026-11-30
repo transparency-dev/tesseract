@@ -15,10 +15,10 @@ terraform {
 
 locals {
   mig_logs = {
-    for name, v in var.logs : name => v if v.backend_type != "cloudrun"
+    for name, v in var.logs : name => v if contains(["mig", "dual"], v.backend_type)
   }
   cloudrun_logs = {
-    for name, v in var.logs : name => v if v.backend_type != "mig"
+    for name, v in var.logs : name => v if contains(["dual", "cloudrun"], v.backend_type)
   }
 }
 
@@ -89,7 +89,7 @@ module "gce-lb-http" {
 resource "google_compute_region_network_endpoint_group" "cloudrun_negs" {
   for_each = local.cloudrun_logs
 
-  name                  = "${each.key}-cloudrun-neg"
+  name                  = "${coalesce(each.value.cloudrun_service_name, each.key)}-cloudrun-neg"
   project               = var.project_id
   region                = coalesce(each.value.cloudrun_region, each.value.region)
   network_endpoint_type = "SERVERLESS"
@@ -97,6 +97,8 @@ resource "google_compute_region_network_endpoint_group" "cloudrun_negs" {
   cloud_run {
     service = coalesce(each.value.cloudrun_service_name, each.key)
   }
+
+  depends_on = [google_cloud_run_v2_service_iam_member.cloudrun_public_invoker]
 
   lifecycle {
     create_before_destroy = true
@@ -121,11 +123,14 @@ resource "google_compute_backend_service" "cloudrun_backends" {
     group = google_compute_region_network_endpoint_group.cloudrun_negs[each.key].id
   }
 
+  // Ensures url_map updates before backend deletion on for_each key removal (fixed name still cannot ForceNew replace in place).
   lifecycle {
     create_before_destroy = true
   }
 }
 
+// Requires Cloud Run ingress = internal-and-cloud-load-balancing (so *.run.app cannot bypass Cloud Armor)
+// and that the target Cloud Run service already exists before applying.
 resource "google_cloud_run_v2_service_iam_member" "cloudrun_public_invoker" {
   for_each = local.cloudrun_logs
 
@@ -134,6 +139,10 @@ resource "google_cloud_run_v2_service_iam_member" "cloudrun_public_invoker" {
   name     = coalesce(each.value.cloudrun_service_name, each.key)
   role     = "roles/run.invoker"
   member   = "allUsers"
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "google_compute_url_map" "url_map" {
@@ -207,6 +216,7 @@ resource "random_id" "suffix" {
   for_each    = var.logs
   byte_length = 4
 
+  // Keep exact keys (including region for Cloud Run logs) to avoid rotating managed SSL certificates.
   keepers = {
     logs = jsonencode({
       region                 = each.value.region
