@@ -148,3 +148,75 @@ run "invalid_dates_not_after_limit_lowercase" {
     var.not_after_limit,
   ]
 }
+
+run "valid_num_vms" {
+  command = plan
+
+  variables {
+    num_vms = 4
+  }
+
+  assert {
+    condition     = google_compute_region_instance_group_manager.instance_group_manager.target_size == 4
+    error_message = "Expected target_size to be 4."
+  }
+}
+
+run "valid_num_vms_zero" {
+  command = plan
+
+  variables {
+    num_vms = 0
+  }
+
+  assert {
+    condition     = google_compute_region_instance_group_manager.instance_group_manager.target_size == 0
+    error_message = "Expected target_size to be 0."
+  }
+}
+
+run "invalid_num_vms_negative" {
+  command = plan
+
+  variables {
+    num_vms = -1
+  }
+
+  expect_failures = [
+    var.num_vms,
+  ]
+}
+
+run "invalid_num_vms_float" {
+  command = plan
+
+  variables {
+    num_vms = 2.5
+  }
+
+  expect_failures = [
+    var.num_vms,
+  ]
+}
+
+run "enable_public_ip_default" {
+  command = plan
+
+  assert {
+    condition     = length(google_compute_region_instance_template.tesseract.network_interface[0].access_config) == 1
+    error_message = "Expected access_config block when enable_public_ip defaults to true."
+  }
+}
+
+run "enable_public_ip_false" {
+  command = plan
+
+  variables {
+    enable_public_ip = false
+  }
+
+  assert {
+    condition     = length(google_compute_region_instance_template.tesseract.network_interface[0].access_config) == 0
+    error_message = "Expected no access_config block when enable_public_ip is false."
+  }
+}

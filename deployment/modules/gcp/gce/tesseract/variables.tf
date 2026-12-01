@@ -39,6 +39,18 @@ variable "machine_type" {
   default     = "n2-standard-4"
 }
 
+variable "num_vms" {
+  description = "Number of VM instances to run in the regional managed instance group"
+  type        = number
+  default     = 3
+  nullable    = false
+
+  validation {
+    condition     = var.num_vms >= 0 && floor(var.num_vms) == var.num_vms
+    error_message = "num_vms must be a non-negative integer."
+  }
+}
+
 variable "bucket" {
   description = "Log GCS bucket"
   type        = string
@@ -185,6 +197,12 @@ variable "extra_tesseract_flags" {
   default     = []
 }
 
+variable "distribution_policy_zones" {
+  description = "List of zones in the region across which the regional instance group manager distributes instances. If null, GCE selects 3 zones in the region by default."
+  type        = list(string)
+  default     = null
+}
+
 variable "distribution_policy_target_shape" {
   description = "Target distribution shape for regional instance group manager (EVEN, BALANCED, ANY, ANY_SINGLE_ZONE)"
   type        = string
@@ -195,4 +213,11 @@ variable "distribution_policy_target_shape" {
     condition     = contains(["EVEN", "BALANCED", "ANY", "ANY_SINGLE_ZONE"], var.distribution_policy_target_shape)
     error_message = "distribution_policy_target_shape must be one of: EVEN, BALANCED, ANY, ANY_SINGLE_ZONE."
   }
+}
+
+variable "enable_public_ip" {
+  description = "If true, assigns an ephemeral public IPv4 address to each VM instance. Set to false when outbound internet egress (e.g. witness and CCADB root fetches) is provided via Cloud NAT and Google APIs are reached via Private Google Access."
+  type        = bool
+  default     = true
+  nullable    = false
 }

@@ -51,11 +51,14 @@ once at startup, and remain trusted thereafter unless rejected with
 `roots_reject_fingerprints`. This backup mechanism ensures that the log can start
 with all its roots, even if the remote endpoint is down.
 
-Roots which hex-encoded SHA256 is mentioned in `roots_reject_finterprints` will
-never be trusted. This flag can be specified multiple time.
+Roots which hex-encoded SHA256 or SubjectPublicKeyInfo SHA256 is mentioned in
+`roots_reject_fingerprints` will never be trusted. This flag can be specified multiple times.
 
 ##### Other filtering
 
+- `intermediates_reject_fingerprints`: Hex-encoded SHA-256 fingerprint of an
+intermediate certificate or its SubjectPublicKeyInfo to reject. May be specified
+multiple times.
 - `reject_expired`: If true, TesseraCT rejects expired certificates.
 - `reject_unexpired`: If true, TesseraCT rejects certificates that are either
 currently valid or not yet valid.
@@ -293,6 +296,23 @@ Multiple TesseraCT server can run concurrently on AWS or GCP. It is also
 possible to run concurrent servers with the POSIX and Vanilla S3 + MySQL
 implementations, **but** this will depend on the underlying storage systems
 being used.
+
+#### Graceful shutdown
+
+On `SIGINT` or `SIGTERM`, TesseraCT stops accepting new connections and, within
+`shutdown_timeout` (8 seconds by default):
+
+1. waits for in-flight HTTP requests to finish, for at most half of
+   `shutdown_timeout`, then closes the connections that are left;
+2. waits for the entries this instance has accepted to be integrated, committed
+   to by a published checkpoint, and processed by antispam;
+3. stops its background tasks.
+
+Set `shutdown_timeout` below the grace period your platform allows before it
+kills the process: for instance, `docker stop` and Cloud Run both allow 10
+seconds by default. Requests which take longer than half of `shutdown_timeout`
+to complete, which `http_deadline` (10 seconds by default) allows, will be
+interrupted.
 
 #### Running multiple logs
 

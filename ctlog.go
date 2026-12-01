@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,8 +51,11 @@ type ChainValidationConfig struct {
 	// remotely.
 	RootsRemoteFetchBackup storage.RootsStorage
 	// RejectRoots is a list of hex-encoded SHA-256 fingerprints of ASN.1 DER
-	// encoded root certificates that should never be trusted.
+	// encoded root certificates or their SubjectPublicKeyInfo that should never be trusted.
 	RejectRoots []string
+	// RejectIntermediates is a list of hex-encoded SHA-256 fingerprints of ASN.1 DER
+	// encoded intermediate certificates or their SubjectPublicKeyInfo that should never be trusted.
+	RejectIntermediates []string
 	// RejectExpired controls if true then the certificate validity period will be
 	// checked against the current time during the validation of submissions.
 	// This will cause expired certificates to be rejected.
@@ -93,6 +97,17 @@ func (s systemTimeSource) Now() time.Time {
 
 var sysTimeSource = systemTimeSource{}
 
+var defaultBlockedSPKIs = []string{
+	"ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+	"49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+	"e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+	"5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+	"43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+	"63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+	"ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+	"92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+}
+
 // newChainValidator checks that a chain validation config is valid,
 // parses it, and loads resources to validate chains.
 func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.ChainValidator, error) {
@@ -107,6 +122,11 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 	}
 	if err := roots.AppendCertsFromPEMFile(cfg.RootsPEMFile); err != nil {
 		return nil, fmt.Errorf("failed to read trusted roots from %q: %v", cfg.RootsPEMFile, err)
+	}
+
+	rejectIntermediates := slices.Concat(defaultBlockedSPKIs, cfg.RejectIntermediates)
+	if _, err := x509util.NewPEMCertPool(rejectIntermediates); err != nil {
+		return nil, fmt.Errorf("failed to validate rejected intermediates: %v", err)
 	}
 
 	if cfg.RejectExpired && cfg.RejectUnexpired {
@@ -203,7 +223,7 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		}()
 	}
 
-	cv := ct.NewChainValidator(roots, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, rejectExtIds, cfg.AcceptSHA1)
+	cv := ct.NewChainValidator(roots, rejectIntermediates, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, rejectExtIds, cfg.AcceptSHA1)
 
 	return cv, nil
 }
@@ -220,6 +240,13 @@ type LogHandlerOpts struct {
 	MaxCertChainBytes int64
 }
 
+// LogHandler serves a log's submission APIs, and shuts the log down.
+type LogHandler struct {
+	http.Handler
+	shutdown func(context.Context) error
+	cancel   context.CancelFunc
+}
+
 // NewLogHandler creates a Tessera based CT log plugged into HTTP handlers.
 //
 // HTTP server handlers implement static-ct-api submission APIs:
@@ -229,13 +256,19 @@ type LogHandlerOpts struct {
 // be served independently, either through the storage's system serving
 // infrastructure directly (GCS over HTTPS for instance), or with an
 // independent serving stack of your choice.
-func NewLogHandler(ctx context.Context, origin string, signer crypto.Signer, cfg ChainValidationConfig, cs storage.CreateStorage, httpDeadline time.Duration, maskInternalErrors bool, pathPrefix string, opts LogHandlerOpts) (http.Handler, error) {
+//
+// ctx must stay live until the returned LogHandler has been shut down.
+func NewLogHandler(ctx context.Context, origin string, signer crypto.Signer, cfg ChainValidationConfig, cs storage.CreateStorage, httpDeadline time.Duration, maskInternalErrors bool, pathPrefix string, opts LogHandlerOpts) (*LogHandler, error) {
+	ctx, cancel := context.WithCancel(ctx)
+
 	cv, err := newChainValidator(ctx, cfg)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("newCertValidationOpts(): %v", err)
 	}
 	log, err := ct.NewLog(ctx, origin, signer, cv, cs, sysTimeSource)
 	if err != nil {
+		cancel()
 		return nil, fmt.Errorf("newLog(): %v", err)
 	}
 
@@ -265,5 +298,37 @@ func NewLogHandler(ctx context.Context, origin string, signer crypto.Signer, cfg
 		_, _ = fmt.Fprint(resp, "ok")
 	})
 
-	return mux, nil
+	return &LogHandler{Handler: mux, shutdown: log.Shutdown, cancel: cancel}, nil
+}
+
+// Shutdown drains the log's storage, then stops background tasks.
+func (h *LogHandler) Shutdown(ctx context.Context) error {
+	defer h.cancel()
+	return h.shutdown(ctx)
+}
+
+// GracefulShutdown drains in-flight HTTP requests, then the log, within timeout.
+// The HTTP drain gets at most half of timeout.
+// ctx must not be cancelled by the termination signal.
+func GracefulShutdown(ctx context.Context, timeout time.Duration, srv *http.Server, h *LogHandler) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	httpCtx, cancelHTTP := context.WithTimeout(ctx, timeout/2)
+	defer cancelHTTP()
+
+	slog.InfoContext(ctx, "HTTP server shutdown: starting...")
+	if err := srv.Shutdown(httpCtx); err != nil {
+		slog.ErrorContext(ctx, "srv.Shutdown()", slog.Any("error", err))
+		if closeErr := srv.Close(); closeErr != nil {
+			slog.ErrorContext(ctx, "srv.Close()", slog.Any("error", closeErr))
+		}
+	}
+	slog.InfoContext(ctx, "HTTP server shutdown: done")
+
+	slog.InfoContext(ctx, "TesseraCT log shutdown: starting...")
+	if err := h.Shutdown(ctx); err != nil {
+		slog.ErrorContext(ctx, "TesseraCT log shutdown", slog.Any("error", err))
+	}
+	slog.InfoContext(ctx, "TesseraCT log shutdown: done")
 }

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Temporary MPTCP fix, needs to be above package declaration:
+//go:debug multipathtcp=0
+
 // The ct_server binary runs the CT personality.
 package main
 
@@ -22,9 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	_ "net/http/pprof"
 	"os"
-
 	"os/signal"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"cloud.google.com/go/spanner"
 	gcs "cloud.google.com/go/storage"
 	"github.com/dustin/go-humanize"
+	"github.com/transparency-dev/formats/policy"
 	"github.com/transparency-dev/tessera"
 	tgcp "github.com/transparency-dev/tessera/storage/gcp"
 	gcp_as "github.com/transparency-dev/tessera/storage/gcp/antispam"
@@ -55,7 +57,8 @@ func init() {
 	flag.Var(&notAfterStart, "not_after_start", "Start of the range of acceptable NotAfter values, inclusive. Leaving this unset or empty implies no lower bound to the range. RFC3339 format, e.g: 2024-01-02T15:04:05Z.")
 	flag.Var(&notAfterLimit, "not_after_limit", "Cut off point of notAfter dates - only notAfter dates strictly *before* notAfterLimit will be accepted. Leaving this unset or empty means no upper bound on the accepted range. RFC3339 format, e.g: 2024-01-02T15:04:05Z.")
 	flag.Var(&additionalSigners, "additional_signer_private_key_secret_name", "Private key secret name for additional Ed25519 checkpoint signatures, may be supplied multiple times. Format: projects/{projectId}/secrets/{secretName}/versions/{secretVersion}.")
-	flag.Var(&rootsRejectFingerprints, "roots_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of a root certificate to reject. May be specified multiple times.")
+	flag.Var(&rootsRejectFingerprints, "roots_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of a root certificate or its SubjectPublicKeyInfo to reject. May be specified multiple times.")
+	flag.Var(&intermediatesRejectFingerprints, "intermediates_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of an intermediate certificate or its SubjectPublicKeyInfo to reject. May be specified multiple times.")
 	flag.Float64Var(&dedupRL, "rate_limit_dedup", 100, "Rate limit for resolving duplicate submissions, in requests per second - i.e. duplicate requests for already integrated entries, which need to be fetched from the log storage by TesseraCT to extract their timestamp. When 0, all duplicate submissions are rejected. When negative, no rate limit is applied.")
 	flag.Var(&rootsRemoteFetchURLs, "roots_remote_fetch_url", "URL to fetch additional trusted roots from. May be specified multiple times.")
 }
@@ -68,26 +71,28 @@ var (
 	dedupRL           float64
 
 	// Functionality flags
-	httpEndpoint             = flag.String("http_endpoint", "localhost:6962", "Endpoint for HTTP (host:port).")
-	maskInternalErrors       = flag.Bool("mask_internal_errors", false, "Don't return error strings with Internal Server Error HTTP responses.")
-	origin                   = flag.String("origin", "", "Origin of the log, for checkpoints. This MUST match the log's submission prefix as per https://c2sp.org/static-ct-api.")
-	pathPrefix               = flag.String("path_prefix", "", "Prefix to use on endpoints URL paths: HOST:PATH_PREFIX/ct/v1/ENDPOINT.")
-	rootsPemFile             = flag.String("roots_pem_file", "", "Path to the file containing root certificates that are acceptable to the log.")
-	rootsRemoteFetchURLs     multiStringFlag
-	rootsRemoteFetchInterval = flag.Duration("roots_remote_fetch_interval", time.Duration(0), "Interval between two fetches from roots_fetch_url, e.g. \"1h\".")
-	rootsRejectFingerprints  multiStringFlag
-	rejectExpired            = flag.Bool("reject_expired", false, "If true then the certificate validity period will be checked against the current time during the validation of submissions. This will cause expired certificates to be rejected.")
-	rejectUnexpired          = flag.Bool("reject_unexpired", false, "If true then TesseraCT rejects certificates that are either currently valid or not yet valid.")
-	extKeyUsages             = flag.String("ext_key_usages", "Any", "If set, will restrict the set of such usages that the server will accept. By default, 'Any' accepts all chains. Accepted values are defined in internal/ct.")
-	rejectExtensions         = flag.String("reject_extension", "", "A list of X.509 extension OIDs, in dotted string form (e.g. '2.3.4.5') which, if present, should cause submissions to be rejected.")
-	acceptSHA1               = flag.Bool("accept_sha1_signing_algorithms", true, "If true, accept chains that use SHA-1 based signing algorithms. This flag will eventually be removed, and such algorithms will be rejected.")
-	enablePublicationAwaiter = flag.Bool("enable_publication_awaiter", true, "If true, waits for the submitted certificate to be covered by a published checkpoint before responding to an add-* request.")
-	witnessPolicyFile        = flag.String("witness_policy_file", "", "(Optional) Path to the file containing the witness policy in the format described at https://git.glasklar.is/sigsum/core/sigsum-go/-/blob/main/doc/policy.md")
-	witnessTimeout           = flag.Duration("witness_timeout", tessera.DefaultWitnessTimeout, "Maximum time to wait for witness responses.")
-	notBeforeRL              = flag.String("rate_limit_old_not_before", "28h:500", "Optionally rate limits submissions with old notBefore dates. Expects a value of with the format: \"<go duration>:<rate limit>\", e.g. \"30d:50\" would impose a limit of 50 certs/s on submissions whose notBefore date is >= 30days old.")
+	httpEndpoint                    = flag.String("http_endpoint", "localhost:6962", "Endpoint for HTTP (host:port).")
+	maskInternalErrors              = flag.Bool("mask_internal_errors", false, "Don't return error strings with Internal Server Error HTTP responses.")
+	origin                          = flag.String("origin", "", "Origin of the log, for checkpoints. This MUST match the log's submission prefix as per https://c2sp.org/static-ct-api.")
+	pathPrefix                      = flag.String("path_prefix", "", "Prefix to use on endpoints URL paths: HOST:PATH_PREFIX/ct/v1/ENDPOINT.")
+	rootsPemFile                    = flag.String("roots_pem_file", "", "Path to the file containing root certificates that are acceptable to the log.")
+	rootsRemoteFetchURLs            multiStringFlag
+	rootsRemoteFetchInterval        = flag.Duration("roots_remote_fetch_interval", time.Duration(0), "Interval between two fetches from roots_fetch_url, e.g. \"1h\".")
+	rootsRejectFingerprints         multiStringFlag
+	intermediatesRejectFingerprints multiStringFlag
+	rejectExpired                   = flag.Bool("reject_expired", false, "If true then the certificate validity period will be checked against the current time during the validation of submissions. This will cause expired certificates to be rejected.")
+	rejectUnexpired                 = flag.Bool("reject_unexpired", false, "If true then TesseraCT rejects certificates that are either currently valid or not yet valid.")
+	extKeyUsages                    = flag.String("ext_key_usages", "Any", "If set, will restrict the set of such usages that the server will accept. By default, 'Any' accepts all chains. Accepted values are defined in internal/ct.")
+	rejectExtensions                = flag.String("reject_extension", "", "A list of X.509 extension OIDs, in dotted string form (e.g. '2.3.4.5') which, if present, should cause submissions to be rejected.")
+	acceptSHA1                      = flag.Bool("accept_sha1_signing_algorithms", true, "If true, accept chains that use SHA-1 based signing algorithms. This flag will eventually be removed, and such algorithms will be rejected.")
+	enablePublicationAwaiter        = flag.Bool("enable_publication_awaiter", true, "If true, waits for the submitted certificate to be covered by a published checkpoint before responding to an add-* request.")
+	witnessPolicyFile               = flag.String("witness_policy_file", "", "(Optional) Path to the file containing the witness policy in the format described at https://git.glasklar.is/sigsum/core/sigsum-go/-/blob/main/doc/policy.md")
+	witnessTimeout                  = flag.Duration("witness_timeout", tessera.DefaultWitnessTimeout, "Maximum time to wait for witness responses.")
+	notBeforeRL                     = flag.String("rate_limit_old_not_before", "28h:500", "Optionally rate limits submissions with old notBefore dates. Expects a value of with the format: \"<go duration>:<rate limit>\", e.g. \"30d:50\" would impose a limit of 50 certs/s on submissions whose notBefore date is >= 30days old.")
 
 	// Performance flags
 	httpDeadline                = flag.Duration("http_deadline", time.Second*10, "Deadline for HTTP requests.")
+	shutdownTimeout             = flag.Duration("shutdown_timeout", 8*time.Second, "Maximum time to drain HTTP requests and the Tessera appender on SIGINT/SIGTERM. Set below the platform's SIGKILL grace period.")
 	maxCertChainBytes           = flag.Int64("max_cert_chain_bytes", 512<<10, "Maximum size of certificate chain in bytes for add-chain and add-pre-chain endpoints (default: 512 KiB)")
 	inMemoryAntispamCacheSize   = flag.String("inmemory_antispam_cache_size", "256k", "Maximum number of entries to keep in the in-memory antispam cache. Unitless with SI metric prefixes, such as '256k'.")
 	checkpointInterval          = flag.Duration("checkpoint_interval", 1500*time.Millisecond, "Interval between publishing checkpoints when the log has grown")
@@ -194,6 +199,7 @@ func main() {
 		NotAfterLimit:            notAfterLimit.t,
 		AcceptSHA1:               *acceptSHA1,
 		RejectRoots:              rootsRejectFingerprints,
+		RejectIntermediates:      intermediatesRejectFingerprints,
 	}
 	if *acceptSHA1 {
 		slog.InfoContext(ctx, `**** WARNING **** This server will accept chains signed
@@ -213,11 +219,13 @@ eventually go away. See /internal/lax509/README.md for more information.`)
 	}
 
 	slog.InfoContext(ctx, "**** CT HTTP Server Starting ****")
-	http.Handle("/", otelhttp.NewHandler(logHandler, "/"))
 
 	// Bring up the HTTP server and serve until we get a signal not to.
+	// Use an explicit handler instead of http.DefaultServeMux so that
+	// transitive dependencies registering /debug/* handlers are not exposed.
 	srv := http.Server{
-		Addr: *httpEndpoint,
+		Addr:    *httpEndpoint,
+		Handler: otelhttp.NewHandler(logHandler, "/"),
 		// Set timeout for reading headers to avoid a slowloris attack.
 		ReadHeaderTimeout: 5 * time.Second,
 		MaxHeaderBytes:    8 << 10, // 8 KiB
@@ -226,22 +234,14 @@ eventually go away. See /internal/lax509/README.md for more information.`)
 	shutdownWG.Add(1)
 	go awaitSignal(func() {
 		defer shutdownWG.Done()
-		// Allow 60s for any pending requests to finish then terminate any stragglers
-		// TODO(phboneff): maybe wait for the sequencer queue to be empty?
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-		defer cancel()
-		slog.InfoContext(ctx, "Shutting down HTTP server...")
-		if err := srv.Shutdown(ctx); err != nil {
-			slog.ErrorContext(ctx, "srv.Shutdown()", slog.Any("error", err))
-		}
-		slog.InfoContext(ctx, "HTTP server shutdown")
+		tesseract.GracefulShutdown(ctx, *shutdownTimeout, &srv, logHandler)
 	})
 
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		slog.WarnContext(ctx, "Server exited", slog.Any("error", err))
 	}
 	// Wait will only block if the function passed to awaitSignal was called,
-	// in which case it'll block until the HTTP server has gracefully shutdown
+	// in which case it'll block until the HTTP server and the log have shut down.
 	shutdownWG.Wait()
 }
 
@@ -328,9 +328,9 @@ func newGCPStorage(gc *gcs.Client, hc *http.Client) func(ctx context.Context, si
 			if err != nil {
 				return nil, fmt.Errorf("failed to read witness policy file %q: %v", *witnessPolicyFile, err)
 			}
-			wg, err := tessera.NewWitnessGroupFromPolicy(f)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create witness group from policy: %v", err)
+			var wPol policy.TLogPolicy
+			if err := wPol.Unmarshal(f); err != nil {
+				return nil, fmt.Errorf("failed to parse witness policy: %v", err)
 			}
 
 			// Don't block if witnesses are unavailable.
@@ -338,12 +338,10 @@ func newGCPStorage(gc *gcs.Client, hc *http.Client) func(ctx context.Context, si
 				FailOpen: true,
 				Timeout:  *witnessTimeout,
 			}
-			opts.WithWitnesses(wg, wOpts)
+			opts.WithWitnessPolicy(wPol, wOpts)
 		}
 
-		// TODO(phbnf): figure out the best way to thread the `shutdown` func NewAppends returns back out to main so we can cleanly close Tessera down
-		// when it's time to exit.
-		appender, _, reader, err := tessera.NewAppender(ctx, driver, opts)
+		appender, shutdown, reader, err := tessera.NewAppender(ctx, driver, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize GCP Tessera appender: %v", err)
 		}
@@ -355,6 +353,7 @@ func newGCPStorage(gc *gcs.Client, hc *http.Client) func(ctx context.Context, si
 
 		sopts := storage.CTStorageOptions{
 			Appender:            appender,
+			Shutdown:            shutdown,
 			Reader:              reader,
 			IssuerStorage:       issuerStorage,
 			AwaiterPollInterval: *awaiterPollInterval,

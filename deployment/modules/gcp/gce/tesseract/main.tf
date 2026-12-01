@@ -198,12 +198,21 @@ resource "google_compute_region_instance_template" "tesseract" {
     source_image = data.google_compute_image.cos.self_link
     auto_delete  = true
     boot         = true
+    // Gen 4+ machine series require hyperdisk-balanced; Gen 3 (plus t2a/g2) require pd-balanced;
+    // Gen 1/2 default to pd-standard.
+    disk_type = can(regex("(?i)^[a-z]+[4-9][a-z]*-", var.machine_type)) ? "hyperdisk-balanced" : (
+      can(regex("(?i)^([a-z]+3[a-z]*|t2a|g2)-", var.machine_type)) ? "pd-balanced" : "pd-standard"
+    )
   }
 
   network_interface {
-    network = "default"
-    access_config {
-      // Ephemeral public IP for outbound witness requests.
+    network    = "default"
+    subnetwork = "projects/${var.project_id}/regions/${var.location}/subnetworks/default"
+    dynamic "access_config" {
+      for_each = var.enable_public_ip ? [1] : []
+      content {
+        // Ephemeral public IP for outbound witness requests when Cloud NAT is not used.
+      }
     }
   }
 
@@ -244,6 +253,7 @@ resource "google_compute_region_instance_group_manager" "instance_group_manager"
   name   = "${var.base_name}-instance-group-manager"
   region = var.location
 
+  distribution_policy_zones        = var.distribution_policy_zones
   distribution_policy_target_shape = var.distribution_policy_target_shape
 
   version {
@@ -262,7 +272,7 @@ resource "google_compute_region_instance_group_manager" "instance_group_manager"
   }
 
   base_instance_name = var.base_name
-  target_size        = "3"
+  target_size        = var.num_vms
 
   update_policy {
     type                           = "PROACTIVE"
@@ -274,7 +284,8 @@ resource "google_compute_region_instance_group_manager" "instance_group_manager"
     # TODO(phbnf): come back to this, it's a beta feature for now
     # min_ready_sec                  = 50
     replacement_method    = "SUBSTITUTE"
-    max_surge_fixed       = 3 // must be greater or equal than the number of zones, which itself default to 3
+    // must be greater or equal than the number of zones, which itself defaults to 3
+    max_surge_fixed       = var.distribution_policy_zones == null ? 3 : max(3, length(var.distribution_policy_zones))
     max_unavailable_fixed = 0 // wait for new VMs to be up before turning down the old ones
   }
 

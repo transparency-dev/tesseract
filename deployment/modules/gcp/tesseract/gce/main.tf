@@ -34,6 +34,7 @@ module "gce" {
   docker_repo                                = var.docker_repo
   server_docker_image                        = var.server_docker_image
   machine_type                               = var.machine_type
+  num_vms                                    = var.num_vms
   not_after_start                            = var.not_after_start
   not_after_limit                            = var.not_after_limit
   bucket                                     = module.storage.log_bucket.id
@@ -57,7 +58,9 @@ module "gce" {
   roots_reject_fingerprints                  = var.roots_reject_fingerprints
   garbage_collection_interval                = var.garbage_collection_interval
   extra_tesseract_flags                      = var.extra_tesseract_flags
+  distribution_policy_zones                  = var.distribution_policy_zones
   distribution_policy_target_shape           = var.distribution_policy_target_shape
+  enable_public_ip                           = var.enable_public_ip
 
   depends_on = [
     module.storage

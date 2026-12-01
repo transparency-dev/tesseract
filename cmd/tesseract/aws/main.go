@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Temporary MPTCP fix, needs to be above package declaration:
+//go:debug multipathtcp=0
+
 // The ct_server binary runs the CT personality.
 package main
 
@@ -34,6 +37,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/dustin/go-humanize"
 	"github.com/go-sql-driver/mysql"
+	"github.com/transparency-dev/formats/policy"
 	"github.com/transparency-dev/tessera"
 	taws "github.com/transparency-dev/tessera/storage/aws"
 	aws_as "github.com/transparency-dev/tessera/storage/aws/antispam"
@@ -47,17 +51,19 @@ import (
 func init() {
 	flag.Var(&notAfterStart, "not_after_start", "Start of the range of acceptable NotAfter values, inclusive. Leaving this unset or empty implies no lower bound to the range. RFC3339 format, e.g: 2024-01-02T15:04:05Z.")
 	flag.Var(&notAfterLimit, "not_after_limit", "Cut off point of notAfter dates - only notAfter dates strictly *before* notAfterLimit will be accepted. Leaving this unset or empty means no upper bound on the accepted range. RFC3339 format, e.g: 2024-01-02T15:04:05Z.")
-	flag.Var(&rootsRejectFingerprints, "roots_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of a root certificate to reject. May be specified multiple times.")
+	flag.Var(&rootsRejectFingerprints, "roots_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of a root certificate or its SubjectPublicKeyInfo to reject. May be specified multiple times.")
+	flag.Var(&intermediatesRejectFingerprints, "intermediates_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of an intermediate certificate or its SubjectPublicKeyInfo to reject. May be specified multiple times.")
 	flag.Float64Var(&dedupRL, "rate_limit_dedup", 100, "Rate limit for resolving duplicate submissions, in requests per second - i.e. duplicate requests for already integrated entries, which need to be fetched from the log storage by TesseraCT to extract their timestamp. When 0, all duplicate submissions are rejected. When negative, no rate limit is applied.")
 	flag.Var(&rootsRemoteFetchURLs, "roots_remote_fetch_url", "URL to fetch additional trusted roots from. May be specified multiple times.")
 }
 
 // Global flags that affect all log instances.
 var (
-	notAfterStart           timestampFlag
-	notAfterLimit           timestampFlag
-	rootsRejectFingerprints multiStringFlag
-	dedupRL                 float64
+	notAfterStart                   timestampFlag
+	notAfterLimit                   timestampFlag
+	rootsRejectFingerprints         multiStringFlag
+	intermediatesRejectFingerprints multiStringFlag
+	dedupRL                         float64
 
 	// Functionality flags
 	httpEndpoint             = flag.String("http_endpoint", "localhost:6962", "Endpoint for HTTP (host:port).")
@@ -79,6 +85,7 @@ var (
 
 	// Performance flags
 	httpDeadline                = flag.Duration("http_deadline", time.Second*10, "Deadline for HTTP requests.")
+	shutdownTimeout             = flag.Duration("shutdown_timeout", 8*time.Second, "Maximum time to drain HTTP requests and the Tessera appender on SIGINT/SIGTERM. Set below the platform's SIGKILL grace period.")
 	maxCertChainBytes           = flag.Int64("max_cert_chain_bytes", 512<<10, "Maximum size of certificate chain in bytes for add-chain and add-pre-chain endpoints (default: 512 KiB)")
 	inMemoryAntispamCacheSize   = flag.String("inmemory_antispam_cache_size", "256k", "Maximum number of entries to keep in the in-memory antispam cache. Unitless with SI metric prefixes, such as '256k'.")
 	checkpointInterval          = flag.Duration("checkpoint_interval", 1500*time.Millisecond, "Interval between publishing checkpoints when the log has grown")
@@ -163,6 +170,7 @@ func main() {
 		NotAfterLimit:            notAfterLimit.t,
 		AcceptSHA1:               *acceptSHA1,
 		RejectRoots:              rootsRejectFingerprints,
+		RejectIntermediates:      intermediatesRejectFingerprints,
 	}
 	if *acceptSHA1 {
 		slog.InfoContext(ctx, `**** WARNING **** This server will accept chains signed
@@ -183,11 +191,13 @@ eventually go away. See /internal/lax509/README.md for more information.`)
 	}
 
 	slog.InfoContext(ctx, "**** CT HTTP Server Starting ****")
-	http.Handle("/", otelhttp.NewHandler(logHandler, "/"))
 
 	// Bring up the HTTP server and serve until we get a signal not to.
+	// Use an explicit handler instead of http.DefaultServeMux so that
+	// transitive dependencies registering /debug/* handlers are not exposed.
 	srv := http.Server{
-		Addr: *httpEndpoint,
+		Addr:    *httpEndpoint,
+		Handler: otelhttp.NewHandler(logHandler, "/"),
 		// Set timeout for reading headers to avoid a slowloris attack.
 		ReadHeaderTimeout: 5 * time.Second,
 		MaxHeaderBytes:    8 << 10, // 8 KiB
@@ -196,22 +206,14 @@ eventually go away. See /internal/lax509/README.md for more information.`)
 	shutdownWG.Add(1)
 	go awaitSignal(func() {
 		defer shutdownWG.Done()
-		// Allow 60s for any pending requests to finish then terminate any stragglers
-		// TODO(phboneff): maybe wait for the sequencer queue to be empty?
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
-		defer cancel()
-		slog.InfoContext(ctx, "Shutting down HTTP server...")
-		if err := srv.Shutdown(ctx); err != nil {
-			slog.ErrorContext(ctx, "srv.Shutdown()", slog.Any("error", err))
-		}
-		slog.InfoContext(ctx, "HTTP server shutdown")
+		tesseract.GracefulShutdown(ctx, *shutdownTimeout, &srv, logHandler)
 	})
 
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		slog.WarnContext(ctx, "Server exited", slog.Any("error", err))
 	}
 	// Wait will only block if the function passed to awaitSignal was called,
-	// in which case it'll block until the HTTP server has gracefully shutdown
+	// in which case it'll block until the HTTP server and the log have shut down.
 	shutdownWG.Wait()
 }
 
@@ -267,9 +269,9 @@ func newAWSStorageFunc(awsCfg taws.Config) func(ctx context.Context, signer note
 			if err != nil {
 				return nil, fmt.Errorf("failed to read witness policy file %q: %v", *witnessPolicyFile, err)
 			}
-			wg, err := tessera.NewWitnessGroupFromPolicy(f)
-			if err != nil {
-				return nil, fmt.Errorf("failed to create witness group from policy: %v", err)
+			var wPol policy.TLogPolicy
+			if err := wPol.Unmarshal(f); err != nil {
+				return nil, fmt.Errorf("failed to parse witness policy: %v", err)
 			}
 
 			// Don't block if witnesses are unavailable.
@@ -277,10 +279,10 @@ func newAWSStorageFunc(awsCfg taws.Config) func(ctx context.Context, signer note
 				FailOpen: true,
 				Timeout:  *witnessTimeout,
 			}
-			opts.WithWitnesses(wg, wOpts)
+			opts.WithWitnessPolicy(wPol, wOpts)
 		}
 
-		appender, _, reader, err := tessera.NewAppender(ctx, driver, opts)
+		appender, shutdown, reader, err := tessera.NewAppender(ctx, driver, opts)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize AWS Tessera storage: %v", err)
 		}
@@ -296,6 +298,7 @@ func newAWSStorageFunc(awsCfg taws.Config) func(ctx context.Context, signer note
 
 		sopts := storage.CTStorageOptions{
 			Appender:            appender,
+			Shutdown:            shutdown,
 			Reader:              reader,
 			IssuerStorage:       issuerStorage,
 			AwaiterPollInterval: *awaiterPollInterval,
