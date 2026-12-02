@@ -30,7 +30,7 @@ require (
 	github.com/kylelemons/godebug v1.1.0
 	github.com/rivo/tview v0.42.0
 	github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7
-	github.com/transparency-dev/merkle v0.0.3-0.20260727102338-4491f478b7dc
+	github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d
 	github.com/transparency-dev/tessera v1.0.3-0.20261109172542-7b61b8aa16d2
 	go.opentelemetry.io/contrib/detectors/gcp v1.47.0
 	go.opentelemetry.io/contrib/exporters/autoexport v0.72.0
