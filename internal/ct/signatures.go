@@ -34,6 +34,22 @@ import (
 
 const nanosPerMilli int64 = int64(time.Millisecond / time.Nanosecond)
 
+// ValidatePublicKey verifies that k is a supported CT log public key
+// (ECDSA or ML-DSA-44).
+func ValidatePublicKey(k crypto.PublicKey) error {
+	switch key := k.(type) {
+	case *ecdsa.PublicKey:
+		return nil
+	case *mldsa.PublicKey:
+		if key.Parameters() != mldsa.MLDSA44() {
+			return fmt.Errorf("unsupported ML-DSA parameter set: %v", key.Parameters())
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported key type: %T", key)
+	}
+}
+
 func digitallySign(signer crypto.Signer, data []byte) (rfc6962.DigitallySigned, error) {
 	alg, err := tls.SignatureAndHashAlgorithmFromPubKey(signer.Public())
 	if err != nil {
@@ -46,6 +62,7 @@ func digitallySign(signer crypto.Signer, data []byte) (rfc6962.DigitallySigned, 
 		h := sha256.Sum256(data)
 		signature, err = signer.Sign(rand.Reader, h[:], crypto.SHA256)
 	case *mldsa.PublicKey:
+		// TODO: decide whether ML-DSA should sign the raw data or its hash.
 		signature, err = signer.Sign(rand.Reader, data, crypto.Hash(0))
 	default:
 		return rfc6962.DigitallySigned{}, fmt.Errorf("unsupported key type: %T", signer.Public())
@@ -217,7 +234,7 @@ func (cts *cpSigner) KeyHash() uint32 {
 
 // NewCpSigner returns a new note signer that can sign https://c2sp.org/static-ct-api checkpoints.
 func NewCpSigner(cs crypto.Signer, origin string, timeSource TimeSource) (note.Signer, error) {
-	if _, err := tls.SignatureAndHashAlgorithmFromPubKey(cs.Public()); err != nil {
+	if err := ValidatePublicKey(cs.Public()); err != nil {
 		return nil, err
 	}
 	logID, err := getCTLogID(cs.Public())
@@ -288,7 +305,7 @@ func NewCpVerifier(pubKey crypto.PublicKey, origin string) (note.Verifier, error
 	if origin == "" {
 		return nil, errors.New("empty origin")
 	}
-	if _, err := tls.SignatureAndHashAlgorithmFromPubKey(pubKey); err != nil {
+	if err := ValidatePublicKey(pubKey); err != nil {
 		return nil, err
 	}
 	logID, err := getCTLogID(pubKey)

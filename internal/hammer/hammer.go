@@ -582,7 +582,7 @@ func newAddChainResponseVerifier(pubKey crypto.PublicKey) (addChainResponseVerif
 			return 0, 0, errors.New("cannot verify SCT: log public key is nil")
 		}, errors.New("log public key is nil")
 	}
-	if _, err := tlstypes.SignatureAndHashAlgorithmFromPubKey(pubKey); err != nil {
+	if err := ct.ValidatePublicKey(pubKey); err != nil {
 		return func(reqBytes []byte, respBytes []byte) (uint64, uint64, error) {
 			return 0, 0, fmt.Errorf("cannot verify SCT: %w", err)
 		}, err

@@ -14,7 +14,6 @@ import (
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
-	"github.com/transparency-dev/tesseract/internal/types/tls"
 	"github.com/transparency-dev/tesseract/storage"
 )
 
@@ -86,11 +85,11 @@ func NewLog(ctx context.Context, origin string, signer crypto.Signer, cv ChainVa
 	}
 	log.origin = origin
 
-	// Validate signer that only ECDSA or ML-DSA-44 is supported.
+	// Validate that only ECDSA or ML-DSA-44 signers are accepted.
 	if signer == nil {
 		return nil, errors.New("empty signer")
 	}
-	if _, err := tls.SignatureAndHashAlgorithmFromPubKey(signer.Public()); err != nil {
+	if err := ValidatePublicKey(signer.Public()); err != nil {
 		return nil, err
 	}
 
