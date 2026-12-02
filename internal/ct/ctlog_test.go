@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
@@ -28,6 +29,14 @@ func TestNewLog(t *testing.T) {
 	rsaSigner, err := loadPEMPrivateKey("../testdata/test_ct_server_rsa_private_key.pem")
 	if err != nil {
 		t.Fatalf("Failed to generate RSA key: %v", err)
+	}
+	mldsa44Signer, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
+	}
+	mldsa65Signer, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-65 key: %v", err)
 	}
 	roots, err := x509util.NewPEMCertPool(nil)
 	if err != nil {
@@ -63,6 +72,23 @@ func TestNewLog(t *testing.T) {
 				trustedRoots: roots,
 			},
 			signer: ecdsaSigner,
+		},
+		{
+			desc:   "ok-mldsa44",
+			origin: "testlog",
+			cv: chainValidator{
+				trustedRoots: roots,
+			},
+			signer: mldsa44Signer,
+		},
+		{
+			desc:   "unsupported-mldsa65",
+			origin: "testlog",
+			cv: chainValidator{
+				trustedRoots: roots,
+			},
+			signer:  mldsa65Signer,
+			wantErr: "unsupported ML-DSA parameter set",
 		},
 		{
 			desc:   "incorrect-signer-type",

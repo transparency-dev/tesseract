@@ -15,14 +15,18 @@
 package tesseract
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"maps"
@@ -30,16 +34,26 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	tfl "github.com/transparency-dev/formats/log"
 	"github.com/transparency-dev/tessera"
+	tposix "github.com/transparency-dev/tessera/storage/posix"
 	"github.com/transparency-dev/tesseract/internal/ccadb"
+	"github.com/transparency-dev/tesseract/internal/ct"
+	"github.com/transparency-dev/tesseract/internal/signer"
 	"github.com/transparency-dev/tesseract/internal/testdata"
+	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
+	"github.com/transparency-dev/tesseract/internal/types/staticct"
+	tlstypes "github.com/transparency-dev/tesseract/internal/types/tls"
+	"github.com/transparency-dev/tesseract/internal/x509util"
 	"github.com/transparency-dev/tesseract/storage"
+	"github.com/transparency-dev/tesseract/storage/posix"
 	"golang.org/x/mod/sumdb/note"
 )
 
@@ -727,5 +741,158 @@ func TestGracefulShutdownHTTPTimeoutReservesLogBudget(t *testing.T) {
 
 	if !logCalled {
 		t.Error("log shutdown was not called")
+	}
+}
+
+func TestMLDSA44EndToEnd(t *testing.T) {
+	ctx := t.Context()
+	origin := "example.com/mldsa44-log"
+
+	rawKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(rawKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey: %v", err)
+	}
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privDER})
+	logSigner, err := signer.NewFromPrivateKeyPEM(privPEM)
+	if err != nil {
+		t.Fatalf("signer.NewFromPrivateKeyPEM: %v", err)
+	}
+
+	storageDir := t.TempDir()
+	cs := func(ctx context.Context, cpSigner note.Signer) (*storage.CTStorage, error) {
+		driver, err := tposix.New(ctx, tposix.Config{Path: storageDir})
+		if err != nil {
+			return nil, err
+		}
+		opts := tessera.NewAppendOptions().
+			WithCheckpointSigner(cpSigner).
+			WithCTLayout().
+			WithCheckpointInterval(100*time.Millisecond).
+			WithBatching(1, 10*time.Millisecond)
+		appender, shutdown, reader, err := tessera.NewAppender(ctx, driver, opts)
+		if err != nil {
+			return nil, err
+		}
+		issuerStorage, err := posix.NewIssuerStorage(ctx, storageDir)
+		if err != nil {
+			return nil, err
+		}
+		return storage.NewCTStorage(ctx, &storage.CTStorageOptions{
+			Appender:            appender,
+			Shutdown:            shutdown,
+			Reader:              reader,
+			IssuerStorage:       issuerStorage,
+			AwaiterPollInterval: 20 * time.Millisecond,
+			EnablePubAwaiter:    true,
+		})
+	}
+
+	cfg := ChainValidationConfig{
+		RootsPEMFile: "./internal/testdata/test_root_ca_cert.pem",
+	}
+	h, err := NewLogHandler(ctx, origin, logSigner, cfg, cs, 5*time.Second, false, "/mldsa44-log", LogHandlerOpts{
+		DedupRL:           -1,
+		MaxCertChainBytes: 512 << 10,
+	})
+	if err != nil {
+		t.Fatalf("NewLogHandler: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+
+	leafPEM, err := os.ReadFile("./internal/testdata/test_leaf_cert_signed_by_root.pem")
+	if err != nil {
+		t.Fatalf("ReadFile(leaf): %v", err)
+	}
+	rootPEM, err := os.ReadFile("./internal/testdata/test_root_ca_cert.pem")
+	if err != nil {
+		t.Fatalf("ReadFile(root): %v", err)
+	}
+	leafCert, err := x509util.CertificateFromPEM(leafPEM)
+	if err != nil {
+		t.Fatalf("CertificateFromPEM(leaf): %v", err)
+	}
+	rootCert, err := x509util.CertificateFromPEM(rootPEM)
+	if err != nil {
+		t.Fatalf("CertificateFromPEM(root): %v", err)
+	}
+
+	reqBody, err := json.Marshal(rfc6962.AddChainRequest{
+		Chain: [][]byte{leafCert.Raw, rootCert.Raw},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://"+origin+"/ct/v1/add-chain", bytes.NewReader(reqBody))
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /ct/v1/add-chain status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var resp rfc6962.AddChainResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("json.Unmarshal(resp): %v", err)
+	}
+
+	// Verify SCT LogID and ML-DSA-44 signature.
+	pubDER, err := x509.MarshalPKIXPublicKey(logSigner.Public())
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	wantLogID := sha256.Sum256(pubDER)
+	if !bytes.Equal(resp.ID, wantLogID[:]) {
+		t.Fatalf("SCT LogID = %x, want %x", resp.ID, wantLogID)
+	}
+
+	var ds rfc6962.DigitallySigned
+	if rest, err := tlstypes.Unmarshal(resp.Signature, &ds); err != nil {
+		t.Fatalf("tlstypes.Unmarshal(Signature): %v", err)
+	} else if len(rest) != 0 {
+		t.Fatalf("unexpected trailing bytes in DigitallySigned: %d", len(rest))
+	}
+	if ds.Algorithm != tlstypes.MLDSA44 {
+		t.Fatalf("SCT signature algorithm = %v, want %v", ds.Algorithm, tlstypes.MLDSA44)
+	}
+
+	extBytes, err := base64.StdEncoding.DecodeString(resp.Extensions)
+	if err != nil {
+		t.Fatalf("DecodeString(Extensions): %v", err)
+	}
+	sctInput := *staticct.NewCertificateTimestamp(extBytes, resp.Timestamp, false, leafCert.Raw, [32]byte{})
+	rawSCT, err := tlstypes.Marshal(sctInput)
+	if err != nil {
+		t.Fatalf("tlstypes.Marshal(sctInput): %v", err)
+	}
+	if err := ct.VerifyDigitallySigned(logSigner.Public(), rawSCT, ds); err != nil {
+		t.Fatalf("SCT signature verification failed: %v", err)
+	}
+
+	// Verify published checkpoint has ONLY the ML-DSA-44 signature and verifies cleanly.
+	cpRaw, err := os.ReadFile(filepath.Join(storageDir, "checkpoint"))
+	if err != nil {
+		t.Fatalf("ReadFile(checkpoint): %v", err)
+	}
+	cpVerifier, err := ct.NewCpVerifier(logSigner.Public(), origin)
+	if err != nil {
+		t.Fatalf("ct.NewCpVerifier: %v", err)
+	}
+	cp, _, cpNote, err := tfl.ParseCheckpoint(cpRaw, origin, cpVerifier)
+	if err != nil {
+		t.Fatalf("ParseCheckpoint: %v\ncheckpoint:\n%s", err, string(cpRaw))
+	}
+	if cp.Size != 1 {
+		t.Fatalf("checkpoint size = %d, want 1", cp.Size)
+	}
+	if len(cpNote.Sigs) != 1 || len(cpNote.UnverifiedSigs) != 0 {
+		t.Fatalf("checkpoint signatures = %d verified, %d unverified; want 1 verified, 0 unverified", len(cpNote.Sigs), len(cpNote.UnverifiedSigs))
 	}
 }

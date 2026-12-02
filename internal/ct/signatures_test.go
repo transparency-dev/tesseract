@@ -16,7 +16,9 @@ package ct
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -25,11 +27,14 @@ import (
 	"time"
 
 	"github.com/kylelemons/godebug/pretty"
+	tfl "github.com/transparency-dev/formats/log"
+	tdnote "github.com/transparency-dev/formats/note"
 	"github.com/transparency-dev/tesseract/internal/testdata"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
+	"github.com/transparency-dev/tesseract/internal/types/staticct"
 	"github.com/transparency-dev/tesseract/internal/types/tls"
 	"github.com/transparency-dev/tesseract/internal/x509util"
-	"github.com/transparency-dev/tesseract/internal/types/staticct"
+	"golang.org/x/mod/sumdb/note"
 )
 
 var (
@@ -416,5 +421,195 @@ func TestBuildCp(t *testing.T) {
 	valid := ecdsa.VerifyASN1(ecdsaSigner.Public().(*ecdsa.PublicKey), h[:], sig.Signature.Signature)
 	if !valid {
 		t.Errorf("buildCp returned an invalid signature")
+	}
+}
+
+func TestSignV1SCTMLDSA44(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	wantLogID, err := getCTLogID(priv.Public())
+	if err != nil {
+		t.Fatalf("getCTLogID: %v", err)
+	}
+	signer := &sctSigner{signer: priv}
+
+	for _, tc := range []struct {
+		name  string
+		input *rfc6962.CertificateTimestamp
+	}{
+		{name: "certificate", input: defaultCertificateSCTInput()},
+		{name: "precertificate", input: defaultPrecertSCTInput()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := signer.Sign(*tc.input)
+			if err != nil {
+				t.Fatalf("Sign(): %v", err)
+			}
+			if got.SCTVersion != rfc6962.V1 {
+				t.Errorf("SCTVersion = %v, want %v", got.SCTVersion, rfc6962.V1)
+			}
+			if got.LogID.KeyID != wantLogID {
+				t.Errorf("LogID = %x, want %x", got.LogID.KeyID, wantLogID)
+			}
+			if got.Signature.Algorithm != tls.MLDSA44 {
+				t.Fatalf("Signature.Algorithm = %v, want %v", got.Signature.Algorithm, tls.MLDSA44)
+			}
+
+			// Verify wire bytes start with TLS SignatureScheme 0x0904.
+			dsWire, err := tls.Marshal(got.Signature)
+			if err != nil {
+				t.Fatalf("tls.Marshal(Signature): %v", err)
+			}
+			if len(dsWire) < 4 || dsWire[0] != 0x09 || dsWire[1] != 0x04 {
+				t.Fatalf("DigitallySigned wire prefix = %x, want 0904", dsWire[:min(len(dsWire), 4)])
+			}
+
+			rawInput, err := tls.Marshal(*tc.input)
+			if err != nil {
+				t.Fatalf("tls.Marshal(input): %v", err)
+			}
+			if err := mldsa.Verify(priv.PublicKey(), rawInput, got.Signature.Signature, nil); err != nil {
+				t.Fatalf("mldsa.Verify over raw CertificateTimestamp failed: %v", err)
+			}
+			if err := VerifyDigitallySigned(priv.Public(), rawInput, got.Signature); err != nil {
+				t.Fatalf("VerifyDigitallySigned failed: %v", err)
+			}
+
+			// Ensure signature is pure ML-DSA over raw bytes, NOT SHA-256 pre-hashed.
+			digest := sha256.Sum256(rawInput)
+			if err := mldsa.Verify(priv.PublicKey(), digest[:], got.Signature.Signature, nil); err == nil {
+				t.Error("mldsa.Verify unexpectedly succeeded on SHA-256 digest instead of raw bytes")
+			}
+		})
+	}
+}
+
+func TestBuildCpMLDSA44(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+
+	size := uint64(12345)
+	hash := sha256.Sum256([]byte("test_hash_value"))
+
+	checkpointSig, err := buildCp(priv, size, fixedTimeMillis, hash[:])
+	if err != nil {
+		t.Fatalf("buildCp failed: %v", err)
+	}
+
+	var sig rfc6962NoteSignature
+	rest, err := tls.Unmarshal(checkpointSig, &sig)
+	if err != nil {
+		t.Fatalf("failed to unmarshal checkpoint sig: %v", err)
+	}
+	if len(rest) != 0 {
+		t.Fatalf("unexpected trailing bytes: %d", len(rest))
+	}
+	if sig.Timestamp != fixedTimeMillis {
+		t.Errorf("timestamp = %d, want %d", sig.Timestamp, fixedTimeMillis)
+	}
+	if sig.Signature.Algorithm != tls.MLDSA44 {
+		t.Fatalf("algorithm = %v, want %v", sig.Signature.Algorithm, tls.MLDSA44)
+	}
+
+	sth := rfc6962.SignedTreeHead{
+		Version:        rfc6962.V1,
+		TreeSize:       size,
+		Timestamp:      fixedTimeMillis,
+		SHA256RootHash: hash,
+	}
+	sthBytes, err := serializeSTHSignatureInput(sth)
+	if err != nil {
+		t.Fatalf("serializeSTHSignatureInput: %v", err)
+	}
+	if err := mldsa.Verify(priv.PublicKey(), sthBytes, sig.Signature.Signature, nil); err != nil {
+		t.Fatalf("mldsa.Verify over TreeHeadSignature failed: %v", err)
+	}
+}
+
+func TestNewCpSignerAndVerifier(t *testing.T) {
+	ecdsaSigner, err := loadPEMPrivateKey("../testdata/test_ct_server_ecdsa_private_key.pem")
+	if err != nil {
+		t.Fatalf("loadPEMPrivateKey: %v", err)
+	}
+	mldsaSigner, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	otherMLDSA, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(other): %v", err)
+	}
+
+	origin := "example.com/test-log"
+	hash := sha256.Sum256([]byte("root"))
+	cpText := string(tfl.Checkpoint{
+		Origin: origin,
+		Size:   42,
+		Hash:   hash[:],
+	}.Marshal())
+
+	for _, tc := range []struct {
+		name           string
+		signer         crypto.Signer
+		crossCheckNote bool
+	}{
+		{name: "ECDSA", signer: ecdsaSigner, crossCheckNote: true},
+		{name: "ML-DSA-44", signer: mldsaSigner, crossCheckNote: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpS, err := NewCpSigner(tc.signer, origin, NewFixedTimeSource(fixedTime))
+			if err != nil {
+				t.Fatalf("NewCpSigner: %v", err)
+			}
+			cpV, err := NewCpVerifier(tc.signer.Public(), origin)
+			if err != nil {
+				t.Fatalf("NewCpVerifier: %v", err)
+			}
+
+			signed, err := note.Sign(&note.Note{Text: cpText}, cpS)
+			if err != nil {
+				t.Fatalf("note.Sign: %v", err)
+			}
+			n, err := note.Open(signed, note.VerifierList(cpV))
+			if err != nil {
+				t.Fatalf("note.Open(cpV): %v", err)
+			}
+			if len(n.Sigs) != 1 {
+				t.Fatalf("len(n.Sigs) = %d, want 1", len(n.Sigs))
+			}
+
+			if tc.crossCheckNote {
+				vkey, err := tdnote.RFC6962VerifierString(origin, tc.signer.Public())
+				if err != nil {
+					t.Fatalf("RFC6962VerifierString: %v", err)
+				}
+				tdV, err := tdnote.NewVerifier(vkey)
+				if err != nil {
+					t.Fatalf("tdnote.NewVerifier: %v", err)
+				}
+				if _, err := note.Open(signed, note.VerifierList(tdV)); err != nil {
+					t.Fatalf("note.Open(tdnote): %v", err)
+				}
+			}
+
+			// Tampered checkpoint body must fail verification.
+			tampered := bytes.Replace(signed, []byte("\n42\n"), []byte("\n43\n"), 1)
+			if _, err := note.Open(tampered, note.VerifierList(cpV)); err == nil {
+				t.Error("note.Open succeeded on tampered checkpoint, want error")
+			}
+
+			// Wrong verifier key must fail verification.
+			wrongV, err := NewCpVerifier(otherMLDSA.Public(), origin)
+			if err != nil {
+				t.Fatalf("NewCpVerifier(wrong): %v", err)
+			}
+			if _, err := note.Open(signed, note.VerifierList(wrongV)); err == nil {
+				t.Error("note.Open succeeded with wrong key, want error")
+			}
+		})
 	}
 }

@@ -17,53 +17,21 @@ package main
 import (
 	"context"
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"log/slog"
 	"strings"
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+	"github.com/transparency-dev/tesseract/internal/signer"
 	"golang.org/x/mod/sumdb/note"
 )
 
-// TODO: Move ECDSAWithSHA256Signer to internal signer package.
-// ECDSAWithSHA256Signer implements crypto.Signer using Google Cloud Secret Manager.
-// Only crypto.SHA256 and ECDSA are supported.
-type ECDSAWithSHA256Signer struct {
-	publicKey  *ecdsa.PublicKey
-	privateKey *ecdsa.PrivateKey
-}
-
-// Public returns the public key stored in the Signer object.
-func (s *ECDSAWithSHA256Signer) Public() crypto.PublicKey {
-	return s.publicKey
-}
-
-// Sign signs digest with the private key stored in Google Cloud Secret Manager.
-func (s *ECDSAWithSHA256Signer) Sign(rand io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
-	// Verify hash function and digest bytes length.
-	if opts == nil {
-		return nil, errors.New("opts cannot be nil")
-	}
-	if opts.HashFunc() != crypto.SHA256 {
-		return nil, fmt.Errorf("unsupported hash func: %v", opts.HashFunc())
-	}
-	if len(digest) != opts.HashFunc().Size() {
-		return nil, fmt.Errorf("digest bytes length %d does not match hash function bytes length %d", len(digest), opts.HashFunc().Size())
-	}
-
-	return ecdsa.SignASN1(rand, s.privateKey, digest)
-}
-
-// NewSecretManagerSigner creates a new signer that uses the ECDSA P-256 key pair in
-// Google Cloud Secret Manager for signing digests.
-func NewSecretManagerSigner(ctx context.Context, publicKeySecretName, privateKeySecretName string) (*ECDSAWithSHA256Signer, error) {
+// NewSecretManagerSigner creates a new crypto.Signer from the ECDSA or ML-DSA-44 key pair
+// stored in Google Cloud Secret Manager.
+func NewSecretManagerSigner(ctx context.Context, publicKeySecretName, privateKeySecretName string) (crypto.Signer, error) {
 	client, err := secretmanager.NewClient(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create secret manager client: %w", err)
@@ -78,52 +46,16 @@ func NewSecretManagerSigner(ctx context.Context, publicKeySecretName, privateKey
 		slog.WarnContext(ctx, "Secret version configured to use 'latest' alias; log key will change if a newer version is created.")
 	}
 
-	// Public Key
-	var publicKey crypto.PublicKey
-	pemBlock, err := secretPEM(ctx, client, publicKeySecretName)
+	pubPEM, err := secret(ctx, client, publicKeySecretName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get public key secret PEM (%s): %w", publicKeySecretName, err)
 	}
-	switch pemBlock.Type {
-	case "PUBLIC KEY":
-		publicKey, err = x509.ParsePKIXPublicKey(pemBlock.Bytes)
-	default:
-		return nil, fmt.Errorf("unsupported PEM type: %s", pemBlock.Type)
-	}
-	if err != nil {
-		return nil, err
-	}
-	var ecdsaPublicKey *ecdsa.PublicKey
-	ecdsaPublicKey, ok := publicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("the public key stored in Secret Manager is not an ECDSA key")
-	}
-
-	// Private Key
-	var ecdsaPrivateKey *ecdsa.PrivateKey
-	pemBlock, err = secretPEM(ctx, client, privateKeySecretName)
+	privPEM, err := secret(ctx, client, privateKeySecretName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get private key secret PEM (%s): %w", privateKeySecretName, err)
 	}
-	switch pemBlock.Type {
-	case "EC PRIVATE KEY":
-		ecdsaPrivateKey, err = x509.ParseECPrivateKey(pemBlock.Bytes)
-	default:
-		return nil, fmt.Errorf("unsupported PEM type: %s", pemBlock.Type)
-	}
-	if err != nil {
-		return nil, err
-	}
 
-	// Verify the correctness of the signer key pair
-	if !ecdsaPrivateKey.PublicKey.Equal(ecdsaPublicKey) {
-		return nil, errors.New("signer key pair doesn't match")
-	}
-
-	return &ECDSAWithSHA256Signer{
-		publicKey:  ecdsaPublicKey,
-		privateKey: ecdsaPrivateKey,
-	}, nil
+	return signer.NewFromPEM(pubPEM, privPEM)
 }
 
 func secret(ctx context.Context, client *secretmanager.Client, secretName string) ([]byte, error) {
@@ -141,23 +73,6 @@ func secret(ctx context.Context, client *secretmanager.Client, secretName string
 	}
 
 	return resp.Payload.Data, nil
-}
-
-func secretPEM(ctx context.Context, client *secretmanager.Client, secretName string) (*pem.Block, error) {
-	payload, err := secret(ctx, client, secretName)
-	if err != nil {
-		return nil, err
-	}
-
-	pemBlock, rest := pem.Decode(payload)
-	if pemBlock == nil {
-		return nil, errors.New("failed to decode PEM")
-	}
-	if len(rest) > 0 {
-		return nil, fmt.Errorf("extra data after decoding PEM: %v", rest)
-	}
-
-	return pemBlock, nil
 }
 
 // NewSecretManagerNoteSigner creates a new note.Signer that uses a note-formated Ed25519 key stored in

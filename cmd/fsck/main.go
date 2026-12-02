@@ -17,6 +17,7 @@ package main
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -27,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +38,7 @@ import (
 	"github.com/transparency-dev/tessera/fsck"
 	"github.com/transparency-dev/tesseract/cmd/fsck/internal/tui"
 	"github.com/transparency-dev/tesseract/internal/client"
+	"github.com/transparency-dev/tesseract/internal/ct"
 	"github.com/transparency-dev/tesseract/internal/logger"
 	"golang.org/x/crypto/cryptobyte"
 
@@ -379,7 +382,13 @@ func verifierFromFlags() note.Verifier {
 		slog.ErrorContext(ctx, "Error creating RFC6962 verifier string", slog.Any("error", err))
 		os.Exit(1)
 	}
-	logSigV, err := tdnote.NewVerifier(verifierKey)
+	var logSigV note.Verifier
+	if _, ok := pub.(*mldsa.PublicKey); ok {
+		name, _, _ := strings.Cut(verifierKey, "+")
+		logSigV, err = ct.NewCpVerifier(pub, name)
+	} else {
+		logSigV, err = tdnote.NewVerifier(verifierKey)
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "Error creating verifier", slog.Any("error", err))
 		os.Exit(1)

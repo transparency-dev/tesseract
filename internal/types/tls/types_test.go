@@ -15,8 +15,10 @@
 package tls
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"testing"
 )
 
@@ -63,6 +65,10 @@ func TestDigitallySignedString(t *testing.T) {
 			want: "Signature: HashAlgo=SHA256 SignAlgo=ECDSA Value=0102",
 		},
 		{
+			ds:   DigitallySigned{Algorithm: MLDSA44, Signature: []byte{0xaa, 0xbb}},
+			want: "Signature: Algorithm=MLDSA44 Value=aabb",
+		},
+		{
 			ds:   DigitallySigned{Algorithm: SignatureAndHashAlgorithm{Hash: 99, Signature: 99}, Signature: []byte{0x03, 0x04}},
 			want: "Signature: HashAlgo=UNKNOWN(99) SignAlgo=UNKNOWN(99) Value=0304",
 		},
@@ -86,5 +92,79 @@ func TestSignatureAlgorithm(t *testing.T) {
 		if got := SignatureAlgorithmFromPubKey(test.key); got != test.want {
 			t.Errorf("%v: SignatureAlgorithm() = %v, want %v", test.name, got, test.want)
 		}
+	}
+}
+
+func TestSignatureAndHashAlgorithmFromPubKey(t *testing.T) {
+	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(MLDSA44): %v", err)
+	}
+	mldsa65Key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(MLDSA65): %v", err)
+	}
+	mldsa87Key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(MLDSA87): %v", err)
+	}
+
+	for _, test := range []struct {
+		name      string
+		key       crypto.PublicKey
+		want      SignatureAndHashAlgorithm
+		wantWire  []byte
+		wantError bool
+	}{
+		{
+			name:     "ECDSA",
+			key:      new(ecdsa.PublicKey),
+			want:     SignatureAndHashAlgorithm{Hash: SHA256, Signature: ECDSA},
+			wantWire: []byte{0x04, 0x03},
+		},
+		{
+			name:     "ML-DSA-44",
+			key:      mldsa44Key.Public(),
+			want:     MLDSA44,
+			wantWire: []byte{0x09, 0x04},
+		},
+		{
+			name:      "ML-DSA-65 unsupported",
+			key:       mldsa65Key.Public(),
+			wantError: true,
+		},
+		{
+			name:      "ML-DSA-87 unsupported",
+			key:       mldsa87Key.Public(),
+			wantError: true,
+		},
+		{
+			name:      "Other unsupported",
+			key:       "foo",
+			wantError: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := SignatureAndHashAlgorithmFromPubKey(test.key)
+			if test.wantError {
+				if err == nil {
+					t.Fatalf("SignatureAndHashAlgorithmFromPubKey() = %v, nil; want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SignatureAndHashAlgorithmFromPubKey() err = %v; want nil", err)
+			}
+			if got != test.want {
+				t.Fatalf("SignatureAndHashAlgorithmFromPubKey() = %v; want %v", got, test.want)
+			}
+			wire, err := Marshal(got)
+			if err != nil {
+				t.Fatalf("Marshal(%v) err = %v", got, err)
+			}
+			if !bytes.Equal(wire, test.wantWire) {
+				t.Fatalf("Marshal(%v) = %x; want %x", got, wire, test.wantWire)
+			}
+		})
 	}
 }

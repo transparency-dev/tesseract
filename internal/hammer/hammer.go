@@ -22,6 +22,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -46,6 +47,7 @@ import (
 	tdnote "github.com/transparency-dev/formats/note"
 	"github.com/transparency-dev/tesseract/internal/client"
 	"github.com/transparency-dev/tesseract/internal/client/gcp"
+	"github.com/transparency-dev/tesseract/internal/ct"
 	"github.com/transparency-dev/tesseract/internal/hammer/loadtest"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
 	"github.com/transparency-dev/tesseract/internal/types/staticct"
@@ -427,6 +429,14 @@ func logSigVerifier(origin, b64PubKey string) (note.Verifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error creating RFC6962 verifier string: %v", err)
 	}
+	if _, ok := pub.(*mldsa.PublicKey); ok {
+		name, _, _ := strings.Cut(verifierKey, "+")
+		logSigV, err := ct.NewCpVerifier(pub, name)
+		if err != nil {
+			return nil, fmt.Errorf("error creating ML-DSA verifier: %v", err)
+		}
+		return logSigV, nil
+	}
 	logSigV, err := tdnote.NewVerifier(verifierKey)
 	if err != nil {
 		return nil, fmt.Errorf("error creating verifier: %v", err)
@@ -572,6 +582,11 @@ func newAddChainResponseVerifier(pubKey crypto.PublicKey) (addChainResponseVerif
 			return 0, 0, errors.New("cannot verify SCT: log public key is nil")
 		}, errors.New("log public key is nil")
 	}
+	if _, err := tlstypes.SignatureAndHashAlgorithmFromPubKey(pubKey); err != nil {
+		return func(reqBytes []byte, respBytes []byte) (uint64, uint64, error) {
+			return 0, 0, fmt.Errorf("cannot verify SCT: %w", err)
+		}, err
+	}
 	pubBytes, err := x509.MarshalPKIXPublicKey(pubKey)
 	if err != nil {
 		return func(reqBytes []byte, respBytes []byte) (uint64, uint64, error) {
@@ -649,15 +664,9 @@ func newAddChainResponseVerifier(pubKey crypto.PublicKey) (addChainResponseVerif
 		if err != nil {
 			return 0, 0, fmt.Errorf("failed to tlstypes.Marshal sctInput: %w", err)
 		}
-		digest := sha256.Sum256(data)
 
-		switch pk := pubKey.(type) {
-		case *ecdsa.PublicKey:
-			if !ecdsa.VerifyASN1(pk, digest[:], ds.Signature) {
-				return 0, 0, errors.New("SCT ECDSA signature verification failed")
-			}
-		default:
-			return 0, 0, fmt.Errorf("unsupported public key type: %T", pubKey)
+		if err := ct.VerifyDigitallySigned(pubKey, data, ds); err != nil {
+			return 0, 0, fmt.Errorf("SCT signature verification failed: %w", err)
 		}
 
 		return uint64(leafIdx), resp.Timestamp, nil

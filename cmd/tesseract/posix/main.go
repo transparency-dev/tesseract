@@ -21,8 +21,6 @@ package main
 import (
 	"context"
 	"crypto"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -45,6 +43,7 @@ import (
 	tposix "github.com/transparency-dev/tessera/storage/posix"
 	tposix_as "github.com/transparency-dev/tessera/storage/posix/antispam"
 	"github.com/transparency-dev/tesseract"
+	"github.com/transparency-dev/tesseract/internal/signer"
 	"github.com/transparency-dev/tesseract/storage"
 	"github.com/transparency-dev/tesseract/storage/posix"
 	"golang.org/x/mod/sumdb/note"
@@ -366,7 +365,7 @@ func signerFromFlags() crypto.Signer {
 		kf = os.Getenv("LOG_PRIVATE_KEY")
 	}
 	if kf == "" {
-		slog.ErrorContext(context.Background(), "Must specify --priv_key or LOG_PRIVATE_KEY environment variable.")
+		slog.ErrorContext(context.Background(), "Must specify --private_key or LOG_PRIVATE_KEY environment variable.")
 		os.Exit(1)
 	}
 	r, err := os.ReadFile(kf)
@@ -374,17 +373,12 @@ func signerFromFlags() crypto.Signer {
 		slog.ErrorContext(context.Background(), "Failed to read private key", slog.String("path", kf), slog.Any("error", err))
 		os.Exit(1)
 	}
-	block, _ := pem.Decode(r)
-	if block == nil {
-		slog.ErrorContext(context.Background(), "Failed to parse PEM private key", slog.String("path", kf))
-		os.Exit(1)
-	}
-	k, err := x509.ParseECPrivateKey(block.Bytes)
+	s, err := signer.NewFromPrivateKeyPEM(r)
 	if err != nil {
-		slog.ErrorContext(context.Background(), "Failed to parse private key", slog.Any("error", err))
+		slog.ErrorContext(context.Background(), "Failed to parse private key", slog.String("path", kf), slog.Any("error", err))
 		os.Exit(1)
 	}
-	return k
+	return s
 }
 
 // multiStringFlag allows a flag to be specified multiple times on the command

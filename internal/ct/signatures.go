@@ -16,10 +16,13 @@ package ct
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"time"
 
@@ -31,6 +34,59 @@ import (
 
 const nanosPerMilli int64 = int64(time.Millisecond / time.Nanosecond)
 
+func digitallySign(signer crypto.Signer, data []byte) (rfc6962.DigitallySigned, error) {
+	alg, err := tls.SignatureAndHashAlgorithmFromPubKey(signer.Public())
+	if err != nil {
+		return rfc6962.DigitallySigned{}, err
+	}
+
+	var signature []byte
+	switch signer.Public().(type) {
+	case *ecdsa.PublicKey:
+		h := sha256.Sum256(data)
+		signature, err = signer.Sign(rand.Reader, h[:], crypto.SHA256)
+	case *mldsa.PublicKey:
+		signature, err = signer.Sign(rand.Reader, data, crypto.Hash(0))
+	default:
+		return rfc6962.DigitallySigned{}, fmt.Errorf("unsupported key type: %T", signer.Public())
+	}
+	if err != nil {
+		return rfc6962.DigitallySigned{}, err
+	}
+
+	return rfc6962.DigitallySigned{
+		Algorithm: alg,
+		Signature: signature,
+	}, nil
+}
+
+// VerifyDigitallySigned verifies a DigitallySigned signature over raw data
+// using the provided public key (ECDSA with SHA-256 or pure ML-DSA-44).
+func VerifyDigitallySigned(pubKey crypto.PublicKey, data []byte, ds rfc6962.DigitallySigned) error {
+	wantAlg, err := tls.SignatureAndHashAlgorithmFromPubKey(pubKey)
+	if err != nil {
+		return err
+	}
+	if ds.Algorithm != wantAlg {
+		return fmt.Errorf("unexpected signature algorithm %v, want %v", ds.Algorithm, wantAlg)
+	}
+	switch pk := pubKey.(type) {
+	case *ecdsa.PublicKey:
+		h := sha256.Sum256(data)
+		if !ecdsa.VerifyASN1(pk, h[:], ds.Signature) {
+			return errors.New("ECDSA signature verification failed")
+		}
+		return nil
+	case *mldsa.PublicKey:
+		if err := mldsa.Verify(pk, data, ds.Signature, nil); err != nil {
+			return fmt.Errorf("ML-DSA signature verification failed: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported public key type: %T", pubKey)
+	}
+}
+
 type sctSigner struct {
 	signer crypto.Signer
 }
@@ -41,18 +97,9 @@ func (sctSigner *sctSigner) Sign(sctInput rfc6962.CertificateTimestamp) (*rfc696
 		return nil, fmt.Errorf("failed to serialize SCT data: %v", err)
 	}
 
-	h := sha256.Sum256(data)
-	signature, err := sctSigner.signer.Sign(rand.Reader, h[:], crypto.SHA256)
+	digitallySigned, err := digitallySign(sctSigner.signer, data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sign SCT data: %v", err)
-	}
-
-	digitallySigned := rfc6962.DigitallySigned{
-		Algorithm: tls.SignatureAndHashAlgorithm{
-			Hash:      tls.SHA256,
-			Signature: tls.SignatureAlgorithmFromPubKey(sctSigner.signer.Public()),
-		},
-		Signature: signature,
 	}
 
 	logID, err := getCTLogID(sctSigner.signer.Public())
@@ -110,21 +157,14 @@ func buildCp(signer crypto.Signer, size uint64, timeMilli uint64, hash []byte) (
 		return nil, fmt.Errorf("ct.SerializeSTHSignatureInput(): %v", err)
 	}
 
-	h := sha256.Sum256(sthBytes)
-	signature, err := signer.Sign(rand.Reader, h[:], crypto.SHA256)
+	digitallySigned, err := digitallySign(signer, sthBytes)
 	if err != nil {
 		return nil, err
 	}
 
 	rfc6962Note := rfc6962NoteSignature{
 		Timestamp: sth.Timestamp,
-		Signature: rfc6962.DigitallySigned{
-			Algorithm: tls.SignatureAndHashAlgorithm{
-				Hash:      tls.SHA256,
-				Signature: tls.SignatureAlgorithmFromPubKey(signer.Public()),
-			},
-			Signature: signature,
-		},
+		Signature: digitallySigned,
 	}
 
 	sig, err := tls.Marshal(rfc6962Note)
@@ -176,28 +216,100 @@ func (cts *cpSigner) KeyHash() uint32 {
 }
 
 // NewCpSigner returns a new note signer that can sign https://c2sp.org/static-ct-api checkpoints.
-// TODO(phboneff): add tests
 func NewCpSigner(cs crypto.Signer, origin string, timeSource TimeSource) (note.Signer, error) {
+	if _, err := tls.SignatureAndHashAlgorithmFromPubKey(cs.Public()); err != nil {
+		return nil, err
+	}
 	logID, err := getCTLogID(cs.Public())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get logID for signing: %v", err)
 	}
 
+	ns := &cpSigner{
+		sthSigner:  cs,
+		origin:     origin,
+		keyHash:    rfc6962KeyHash(origin, logID),
+		timeSource: timeSource,
+	}
+
+	return ns, nil
+}
+
+type cpVerifier struct {
+	pubKey  crypto.PublicKey
+	origin  string
+	keyHash uint32
+}
+
+func (v *cpVerifier) Name() string {
+	return v.origin
+}
+
+func (v *cpVerifier) KeyHash() uint32 {
+	return v.keyHash
+}
+
+func (v *cpVerifier) Verify(msg, sig []byte) bool {
+	ckpt := &tfl.Checkpoint{}
+	rest, err := ckpt.Unmarshal(msg)
+	if err != nil || len(rest) != 0 {
+		return false
+	}
+	if ckpt.Origin != v.origin {
+		return false
+	}
+	if len(ckpt.Hash) != crypto.SHA256.Size() {
+		return false
+	}
+
+	var noteSig rfc6962NoteSignature
+	sigRest, err := tls.Unmarshal(sig, &noteSig)
+	if err != nil || len(sigRest) != 0 {
+		return false
+	}
+
+	sth := rfc6962.SignedTreeHead{
+		Version:   rfc6962.V1,
+		TreeSize:  ckpt.Size,
+		Timestamp: noteSig.Timestamp,
+	}
+	copy(sth.SHA256RootHash[:], ckpt.Hash)
+
+	sthBytes, err := serializeSTHSignatureInput(sth)
+	if err != nil {
+		return false
+	}
+	return VerifyDigitallySigned(v.pubKey, sthBytes, noteSig.Signature) == nil
+}
+
+// NewCpVerifier returns a note.Verifier for https://c2sp.org/static-ct-api type 0x05 checkpoints
+// signed with ECDSA (SHA-256) or ML-DSA-44.
+func NewCpVerifier(pubKey crypto.PublicKey, origin string) (note.Verifier, error) {
+	if origin == "" {
+		return nil, errors.New("empty origin")
+	}
+	if _, err := tls.SignatureAndHashAlgorithmFromPubKey(pubKey); err != nil {
+		return nil, err
+	}
+	logID, err := getCTLogID(pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get logID for verification: %v", err)
+	}
+	return &cpVerifier{
+		pubKey:  pubKey,
+		origin:  origin,
+		keyHash: rfc6962KeyHash(origin, logID),
+	}, nil
+}
+
+func rfc6962KeyHash(origin string, logID [sha256.Size]byte) uint32 {
 	h := sha256.New()
 	h.Write([]byte(origin))
 	h.Write([]byte{0x0A}) // newline
 	h.Write([]byte{0x05}) // signature type
 	h.Write(logID[:])
 	sum := h.Sum(nil)
-
-	ns := &cpSigner{
-		sthSigner:  cs,
-		origin:     origin,
-		keyHash:    binary.BigEndian.Uint32(sum),
-		timeSource: timeSource,
-	}
-
-	return ns, nil
+	return binary.BigEndian.Uint32(sum)
 }
 
 // getCTLogID takes a log public key and returns the LogID. (see RFC 6962 S3.2)

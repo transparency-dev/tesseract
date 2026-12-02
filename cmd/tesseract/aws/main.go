@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -121,7 +122,7 @@ func main() {
 	ctx := context.Background()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(*slogLevel)})))
 
-	var signer *ECDSAWithSHA256Signer
+	var signer crypto.Signer
 	var err error
 
 	// Check if local key files are specified
