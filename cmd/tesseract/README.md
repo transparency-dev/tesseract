@@ -65,9 +65,6 @@ currently valid or not yet valid.
 - `ext_key_usages`: A list of comma separated [Extended Key Usages (EKU) from x509](https://pkg.go.dev/crypto/x509#ExtKeyUsage).
 Certificates which DO NOT include one or more of these EKUs to be accepted. If
 empty, no filtering is applied.
-- `reject_extension`: A comma separated list of X.509 extension OIDs, in dotted
-string form (e.g. `2.3.4.5`). Certificates that include one or more of these extensions
-will be rejected.
 - `not_after_start`: Start of the range of acceptable NotAfter values,
 inclusive. Leaving this unset or empty implies no lower bound to the range.
 RFC3339 format, e.g: `2024-01-02T15:04:05Z`.

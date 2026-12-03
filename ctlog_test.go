@@ -95,14 +95,6 @@ func TestNewCertValidationOpts(t *testing.T) {
 			},
 		},
 		{
-			desc:    "unknown-reject-ext",
-			wantErr: "failed to parse RejectExtensions",
-			cvCfg: ChainValidationConfig{
-				RootsPEMFile:     "./internal/testdata/fake-ca.cert",
-				RejectExtensions: "1.2.3.4,one.banana.two.bananas",
-			},
-		},
-		{
 			desc:    "limit-before-start",
 			wantErr: "before start",
 			cvCfg: ChainValidationConfig{
@@ -122,13 +114,6 @@ func TestNewCertValidationOpts(t *testing.T) {
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
 				ExtKeyUsages: "ServerAuth,ClientAuth,OCSPSigning",
-			},
-		},
-		{
-			desc: "ok-reject-ext",
-			cvCfg: ChainValidationConfig{
-				RootsPEMFile:     "./internal/testdata/fake-ca.cert",
-				RejectExtensions: "1.2.3.4,5.6.7.8",
 			},
 		},
 		{
