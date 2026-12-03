@@ -867,7 +867,65 @@ func TestRateLimiter(t *testing.T) {
 			}
 		})
 	}
+}
 
+func TestNotBeforeRateLimit(t *testing.T) {
+	tests := []struct {
+		descr   string
+		chains  [][]string
+		wants   []int
+		maxRate float64
+	}{
+		{
+			descr: "allowed",
+			chains: [][]string{
+				{testdata.CertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM},
+				{testdata.TestCertPEM, testdata.CACertPEM},
+			},
+			maxRate: 100,
+			wants:   []int{http.StatusOK, http.StatusOK},
+		},
+		{
+			descr: "rate-limited",
+			chains: [][]string{
+				{testdata.CertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM},
+			},
+			maxRate: 0,
+			wants:   []int{http.StatusTooManyRequests},
+		},
+		{
+			descr: "untrusted-does-not-consume-token",
+			chains: [][]string{
+				{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM},
+				{testdata.CertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM},
+				{testdata.TestCertPEM, testdata.CACertPEM},
+			},
+			maxRate: 1e-9,
+			wants:   []int{http.StatusBadRequest, http.StatusOK, http.StatusTooManyRequests},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.descr, func(t *testing.T) {
+			log, _ := setupTestLog(t)
+			hhOpts := hOpts()
+			hhOpts.RateLimits.NotBefore(0, test.maxRate)
+			server := setupTestServer(t, log, path.Join(prefix, rfc6962.AddChainPath), hhOpts)
+			defer server.Close()
+
+			for i, chain := range test.chains {
+				pool := loadCertsIntoPoolOrDie(t, chain)
+				resp, err := server.Client().Post(server.URL+rfc6962.AddChainPath, "application/json", createJSONChain(t, pool))
+				if err != nil {
+					t.Fatalf("req %d: Post(%s): %v", i, rfc6962.AddChainPath, err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != test.wants[i] {
+					t.Errorf("req %d: Post(%s) status = %d, want %d", i, rfc6962.AddChainPath, resp.StatusCode, test.wants[i])
+				}
+			}
+		})
+	}
 }
 
 func createJSONChain(t *testing.T, p *x509util.PEMCertPool) io.Reader {
