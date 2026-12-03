@@ -74,15 +74,15 @@ const (
 var (
 	// Metrics are all per-log (label "origin"), but may also be
 	// per-entrypoint (label "ep") or per-return-code (label "rc").
-	once                   sync.Once
-	knownLogs              metric.Int64Gauge       // origin => value (always 1.0)
-	lastSCTIndex           metric.Int64Gauge       // origin => value
-	lastSCTTimestamp       metric.Int64Gauge       // origin => value
-	reqCounter             metric.Int64Counter     // origin, op => value
-	rspCounter             metric.Int64Counter     // origin, op, code => value
-	reqDuration            metric.Float64Histogram // origin, op, code => value
-	rateLimitedRequests    metric.Int64Counter     // origin, reason
-	notBeforeAgeUnverified metric.Float64Histogram // origin ==> value
+	once                sync.Once
+	knownLogs           metric.Int64Gauge       // origin => value (always 1.0)
+	lastSCTIndex        metric.Int64Gauge       // origin => value
+	lastSCTTimestamp    metric.Int64Gauge       // origin => value
+	reqCounter          metric.Int64Counter     // origin, op => value
+	rspCounter          metric.Int64Counter     // origin, op, code => value
+	reqDuration         metric.Float64Histogram // origin, op, code => value
+	rateLimitedRequests metric.Int64Counter     // origin, reason
+	notBeforeAge        metric.Float64Histogram // origin => value
 )
 
 // setupMetrics initializes all the exported metrics.
@@ -112,8 +112,8 @@ func setupMetrics() {
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(otel.SubSecondLatencyHistogramBuckets...)))
 
-	notBeforeAgeUnverified = mustCreate(meter.Float64Histogram("tesseract.notbefore.age.unverified",
-		metric.WithDescription("Submission notBefore age"),
+	notBeforeAge = mustCreate(meter.Float64Histogram("tesseract.notbefore.age",
+		metric.WithDescription("Verified submission notBefore age"),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(otel.SubmissionAgeHistogramBuckets...)))
 
@@ -455,21 +455,20 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 		return http.StatusBadRequest, nil, fmt.Errorf("failed to parse add-chain contents: %s", err)
 	}
 
-	notBeforeAgeUnverified.Record(ctx, time.Since(chain[0].NotBefore).Seconds())
-	if ok := opts.RateLimits.AcceptNotBefore(ctx, chain); !ok {
-		opts.RequestLog.addCertToChain(ctx, chain[0])
-		w.Header().Add("Retry-After", strconv.Itoa(rand.IntN(5)+1)) // random retry within [1,6) seconds
-		return http.StatusTooManyRequests,
-			[]attribute.KeyValue{tooManyRequestsReasonKey.String("rate_limit_old_cert")},
-			errors.New(http.StatusText(http.StatusTooManyRequests))
-	}
-
 	chain, err = log.chainValidator.Validate(chain, isPrecert)
 	if err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("failed to verify add-chain contents: %s", err)
 	}
 	for _, cert := range chain {
 		opts.RequestLog.addCertToChain(ctx, cert)
+	}
+
+	notBeforeAge.Record(ctx, time.Since(chain[0].NotBefore).Seconds(), metric.WithAttributes(originKey.String(log.origin)))
+	if ok := opts.RateLimits.AcceptNotBefore(ctx, chain); !ok {
+		w.Header().Add("Retry-After", strconv.Itoa(rand.IntN(5)+1)) // random retry within [1,6) seconds
+		return http.StatusTooManyRequests,
+			[]attribute.KeyValue{tooManyRequestsReasonKey.String("rate_limit_old_cert")},
+			errors.New(http.StatusText(http.StatusTooManyRequests))
 	}
 
 	// Get the current time in the form used throughout RFC6962, namely milliseconds since Unix
