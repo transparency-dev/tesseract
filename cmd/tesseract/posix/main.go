@@ -58,6 +58,10 @@ func init() {
 	flag.Var(&intermediatesRejectFingerprints, "intermediates_reject_fingerprints", "Hex-encoded SHA-256 fingerprint of an intermediate certificate or its SubjectPublicKeyInfo to reject. May be specified multiple times.")
 	flag.Float64Var(&dedupRL, "rate_limit_dedup", 100, "Rate limit for resolving duplicate submissions, in requests per second - i.e. duplicate requests for already integrated entries, which need to be fetched from the log storage by TesseraCT to extract their timestamp. When 0, all duplicate submissions are rejected. When negative, no rate limit is applied.")
 	flag.Var(&rootsRemoteFetchURLs, "roots_remote_fetch_url", "URL to fetch additional trusted roots from. May be specified multiple times.")
+
+	// Deprecated flags.
+	// TODO: delete before Beta.
+	flag.String("reject_extension", "", "DEPRECATED: no longer supported and has no effect; will be removed before Beta.")
 }
 
 // Global flags that affect all log instances.
@@ -121,6 +125,14 @@ func main() {
 	flag.Parse()
 	ctx := context.Background()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.Level(*slogLevel)})))
+
+	// TODO: delete before Beta.
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "reject_extension":
+			slog.ErrorContext(ctx, "Flag is deprecated and has no effect; please remove it from your configuration", slog.String("flag", f.Name))
+		}
+	})
 
 	shutdownOTel := initOTel(ctx, *traceFraction, *origin)
 	defer shutdownOTel(ctx)
