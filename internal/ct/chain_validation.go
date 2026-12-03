@@ -18,11 +18,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/asn1"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -67,24 +65,6 @@ func ParseExtKeyUsages(kus []string) ([]x509.ExtKeyUsage, error) {
 	return lExtKeyUsages, nil
 }
 
-// ParseOIDs parses strings of dot separated numbers into OIDs.
-func ParseOIDs(oids []string) ([]asn1.ObjectIdentifier, error) {
-	ret := make([]asn1.ObjectIdentifier, 0, len(oids))
-	for _, s := range oids {
-		bits := strings.Split(s, ".")
-		var oid asn1.ObjectIdentifier
-		for _, n := range bits {
-			p, err := strconv.Atoi(n)
-			if err != nil {
-				return nil, err
-			}
-			oid = append(oid, p)
-		}
-		ret = append(ret, oid)
-	}
-	return ret, nil
-}
-
 // chainValidator contains various parameters for certificate chain validation.
 type chainValidator struct {
 	// trustedRoots is a pool of certificates that defines the roots the CT log will accept.
@@ -109,13 +89,11 @@ type chainValidator struct {
 	notAfterLimit *time.Time
 	// extKeyUsages contains the list of EKUs to use during chain verification.
 	extKeyUsages []x509.ExtKeyUsage
-	// rejectExtIds contains a list of X.509 extension IDs to reject during chain verification.
-	rejectExtIds []asn1.ObjectIdentifier
 	// acceptSHA1 specifies whether cert chains using SHA-1 based signing algorithms are allowed.
 	acceptSHA1 bool
 }
 
-func NewChainValidator(trustedRoots *x509util.PEMCertPool, rejectIntermediates []string, rejectExpired, rejectUnexpired bool, notAfterStart, notAfterLimit *time.Time, extKeyUsages []x509.ExtKeyUsage, rejectExtIds []asn1.ObjectIdentifier, acceptSHA1 bool) *chainValidator {
+func NewChainValidator(trustedRoots *x509util.PEMCertPool, rejectIntermediates []string, rejectExpired, rejectUnexpired bool, notAfterStart, notAfterLimit *time.Time, extKeyUsages []x509.ExtKeyUsage, acceptSHA1 bool) *chainValidator {
 	return &chainValidator{
 		trustedRoots:        trustedRoots,
 		rejectIntermediates: rejectIntermediates,
@@ -124,7 +102,6 @@ func NewChainValidator(trustedRoots *x509util.PEMCertPool, rejectIntermediates [
 		notAfterStart:       notAfterStart,
 		notAfterLimit:       notAfterLimit,
 		extKeyUsages:        extKeyUsages,
-		rejectExtIds:        rejectExtIds,
 		acceptSHA1:          acceptSHA1,
 	}
 }
@@ -182,24 +159,8 @@ func (cv chainValidator) validate(chain []*x509.Certificate) ([]*x509.Certificat
 		return nil, errors.New("rejecting unexpired certificate")
 	}
 
-	// Check for unwanted extension types, if required.
 	// TODO(al): Refactor CertValidationOpts c'tor to a builder pattern and
-	// pre-calc this in there
-	if len(cv.rejectExtIds) != 0 {
-		badIDs := make(map[string]bool)
-		for _, id := range cv.rejectExtIds {
-			badIDs[id.String()] = true
-		}
-		for idx, ext := range cert.Extensions {
-			extOid := ext.Id.String()
-			if _, ok := badIDs[extOid]; ok {
-				return nil, fmt.Errorf("rejecting certificate containing extension %v at index %d", extOid, idx)
-			}
-		}
-	}
-
-	// TODO(al): Refactor CertValidationOpts c'tor to a builder pattern and
-	// pre-calc this in there too.
+	// pre-calc this in there.
 	if len(cv.extKeyUsages) > 0 {
 		acceptEKUs := make(map[x509.ExtKeyUsage]bool)
 		for _, eku := range cv.extKeyUsages {

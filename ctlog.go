@@ -19,7 +19,6 @@ import (
 	"crypto"
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -68,10 +67,6 @@ type ChainValidationConfig struct {
 	// certificates MUST contain. By default all are accepted. The
 	// values specified must be ones known to the x509 package, comma separated.
 	ExtKeyUsages string
-	// RejectExtensions lists X.509 extension OIDs that newly submitted
-	// certificates MUST NOT contain. Empty by default. Values must be
-	// specificed in dotted string form (e.g. "2.3.4.5").
-	RejectExtensions string
 	// NotAfterStart defines the start of the range of acceptable NotAfter
 	// values, inclusive.
 	// Leaving this unset implies no lower bound to the range.
@@ -148,16 +143,6 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		}
 	}
 
-	var rejectExtIds []asn1.ObjectIdentifier
-	// Filter which extensions are rejected.
-	if cfg.RejectExtensions != "" {
-		lRejectExtensions := strings.Split(cfg.RejectExtensions, ",")
-		rejectExtIds, err = ct.ParseOIDs(lRejectExtensions)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse RejectExtensions: %v", err)
-		}
-	}
-
 	if cfg.RootsRemoteFetchBackup != nil {
 		kvs, err := cfg.RootsRemoteFetchBackup.LoadAll(ctx)
 		if err != nil {
@@ -223,7 +208,7 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		}()
 	}
 
-	cv := ct.NewChainValidator(roots, rejectIntermediates, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, rejectExtIds, cfg.AcceptSHA1)
+	cv := ct.NewChainValidator(roots, rejectIntermediates, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, cfg.AcceptSHA1)
 
 	return cv, nil
 }
