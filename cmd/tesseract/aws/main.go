@@ -58,6 +58,7 @@ func init() {
 	// Deprecated flags.
 	// TODO: delete before Beta.
 	flag.String("reject_extension", "", "DEPRECATED: no longer supported and has no effect; will be removed before Beta.")
+	flag.Bool("accept_sha1_signing_algorithms", true, "DEPRECATED: SHA-1 signing algorithms are now always accepted; setting this flag to false fails startup. Will be removed before Beta.")
 }
 
 // Global flags that affect all log instances.
@@ -77,8 +78,7 @@ var (
 	rootsRemoteFetchInterval = flag.Duration("roots_remote_fetch_interval", time.Duration(0), "Interval between two fetches from roots_fetch_url, e.g. \"1h\". Set to \"0s\" to disable.")
 	rejectExpired            = flag.Bool("reject_expired", false, "If true then the certificate validity period will be checked against the current time during the validation of submissions. This will cause expired certificates to be rejected.")
 	rejectUnexpired          = flag.Bool("reject_unexpired", false, "If true then TesseraCT rejects certificates that are either currently valid or not yet valid.")
-	extKeyUsages             = flag.String("ext_key_usages", "Any", "If set, will restrict the set of such usages that the server will accept. By default, 'Any' accepts all chains. Accepted values are defined in internal/ct.")
-	acceptSHA1               = flag.Bool("accept_sha1_signing_algorithms", true, "If true, accept chains that use SHA-1 based signing algorithms. This flag will eventually be removed, and such algorithms will be rejected.")
+	extKeyUsages             = flag.String("ext_key_usages", "", "If set, restricts the extended key usage that the server will accept. Leave empty (default) to accept all chains, or set to 'ServerAuth' or 'BrandIndicatorForMessageIdentification'.")
 	enablePublicationAwaiter = flag.Bool("enable_publication_awaiter", true, "If true, waits for the submitted certificate to be covered by a published checkpoint before responding to an add-* request.")
 	witnessPolicyFile        = flag.String("witness_policy_file", "", "(Optional) Path to the file containing the witness policy in the format described at https://git.glasklar.is/sigsum/core/sigsum-go/-/blob/main/doc/policy.md")
 	witnessTimeout           = flag.Duration("witness_timeout", tessera.DefaultWitnessTimeout, "Maximum time to wait for witness responses.")
@@ -127,6 +127,12 @@ func main() {
 		switch f.Name {
 		case "reject_extension":
 			slog.ErrorContext(ctx, "Flag is deprecated and has no effect; please remove it from your configuration", slog.String("flag", f.Name))
+		case "accept_sha1_signing_algorithms":
+			if f.Value.String() == "false" {
+				slog.ErrorContext(ctx, "Flag --accept_sha1_signing_algorithms=false is no longer supported; SHA-1 signing algorithms are now always accepted", slog.String("flag", f.Name))
+				os.Exit(1)
+			}
+			slog.ErrorContext(ctx, "Flag is deprecated and has no effect; SHA-1 signing algorithms are now always accepted", slog.String("flag", f.Name))
 		}
 	})
 
@@ -176,14 +182,7 @@ func main() {
 		ExtKeyUsages:             *extKeyUsages,
 		NotAfterStart:            notAfterStart.t,
 		NotAfterLimit:            notAfterLimit.t,
-		AcceptSHA1:               *acceptSHA1,
 		BlockedSPKIs:             blockedSPKIs,
-	}
-	if *acceptSHA1 {
-		slog.InfoContext(ctx, `**** WARNING **** This server will accept chains signed
-using SHA-1 based algorithms. This feature is available to allow chains
-submitted by Chrome's Merge Delay Monitor Root for the time being, but will
-eventually go away. See /internal/lax509/README.md for more information.`)
 	}
 
 	hOpts := tesseract.LogHandlerOpts{

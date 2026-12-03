@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -177,17 +176,17 @@ func (cts *CTStorage) Add(ctx context.Context, entry *ctonly.Entry) (tessera.Ind
 	})
 }
 
-// AddIssuerChain stores every chain certificate under its sha256.
+// AddIssuerChain stores every DER-encoded chain certificate under its sha256.
 //
 // If an object is already stored under this hash, continues.
-func (cts *CTStorage) AddIssuerChain(ctx context.Context, chain []*x509.Certificate) error {
+func (cts *CTStorage) AddIssuerChain(ctx context.Context, chain [][]byte) error {
 	return traceErr(ctx, "tesseract.storage.AddIssuerChain", func(ctx context.Context) error {
 
-		kvs := []KV{}
+		kvs := make([]KV, 0, len(chain))
 		for _, c := range chain {
-			id := sha256.Sum256(c.Raw)
+			id := sha256.Sum256(c)
 			key := []byte(hex.EncodeToString(id[:]))
-			kvs = append(kvs, KV{K: key, V: c.Raw})
+			kvs = append(kvs, KV{K: key, V: c})
 		}
 		if err := cts.storeIssuers(ctx, kvs); err != nil {
 			return fmt.Errorf("error storing intermediates: %v", err)

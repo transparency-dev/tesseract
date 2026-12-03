@@ -15,9 +15,9 @@
 package x509util
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -27,22 +27,24 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/transparency-dev/tesseract/internal/lax509"
+	"filippo.io/sunlight/chain"
+	"golang.org/x/crypto/cryptobyte"
+	cryptobyte_asn1 "golang.org/x/crypto/cryptobyte/asn1"
 )
 
 // String for certificate blocks in BEGIN / END PEM headers
 const pemCertificateBlockType string = "CERTIFICATE"
 
-// PEMCertPool is a wrapper / extension to x509.CertPool. It allows us to access the
-// raw certs, which we need to serve get-roots request and has stricter handling on loading
-// certs into the pool.
+// PEMCertPool is a concurrency-safe set of trusted root certificates backed by
+// filippo.io/sunlight/chain.Roots. It also keeps the raw DER certificates so
+// they can be served by the get-roots endpoint.
 type PEMCertPool struct {
 	mu sync.RWMutex
-	// maps from sha-256 to certificate, used for dup detection
-	fingerprintToCertMap map[[sha256.Size]byte]x509.Certificate
-	rawCerts             []*x509.Certificate
-	certPool             *lax509.CertPool
-	blockedKeys          [][sha256.Size]byte
+	// maps from sha-256 to presence, used for dup detection
+	seen        map[[sha256.Size]byte]struct{}
+	rawCerts    [][]byte
+	roots       *chain.Roots
+	blockedKeys [][sha256.Size]byte
 }
 
 // NewPEMCertPool creates a new, empty, instance of PEMCertPool.
@@ -50,63 +52,103 @@ type PEMCertPool struct {
 // skipped when adding certificates to the pool.
 func NewPEMCertPool(blockedKeys ...[sha256.Size]byte) *PEMCertPool {
 	return &PEMCertPool{
-		mu:                   sync.RWMutex{},
-		fingerprintToCertMap: make(map[[sha256.Size]byte]x509.Certificate),
-		certPool:             lax509.NewCertPool(),
-		blockedKeys:          slices.Clone(blockedKeys),
+		seen:        make(map[[sha256.Size]byte]struct{}),
+		roots:       &chain.Roots{},
+		blockedKeys: slices.Clone(blockedKeys),
 	}
 }
 
-// AddCerts adds certificates to a pool. certs must not be nil.
+// extractSPKI returns the raw DER SubjectPublicKeyInfo from a DER certificate
+// without using crypto/x509, so legacy trust anchors (e.g. negative serial
+// numbers) accepted by filippo.io/sunlight/chain.Roots.Add are supported.
+// TODO: replace if filippo.io/sunlight/chain exposes trust anchor SPKI filtering.
+func extractSPKI(der []byte) ([]byte, bool) {
+	input := cryptobyte.String(der)
+	var cert, tbs, spki cryptobyte.String
+	if !input.ReadASN1(&cert, cryptobyte_asn1.SEQUENCE) ||
+		!cert.ReadASN1(&tbs, cryptobyte_asn1.SEQUENCE) ||
+		!tbs.SkipOptionalASN1(cryptobyte_asn1.Tag(0).Constructed().ContextSpecific()) || // version
+		!tbs.SkipASN1(cryptobyte_asn1.INTEGER) || // serialNumber
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // signature
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // issuer
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // validity
+		!tbs.SkipASN1(cryptobyte_asn1.SEQUENCE) || // subject
+		!tbs.ReadASN1Element(&spki, cryptobyte_asn1.SEQUENCE) { // subjectPublicKeyInfo
+		return nil, false
+	}
+	return spki, true
+}
+
+// AddDERs adds DER-encoded root certificates to the pool.
 //
-// It uses fingerprint to weed out duplicates and identify new certificates.
-// Certificates whose SPKI hash is in blockedKeys are skipped.
-// If any new certificates is detected, the underlying certPool is cloned,
-// new certs are added, and then pools are swapped.
-func (p *PEMCertPool) AddCerts(certs []*x509.Certificate) int {
+// Each certificate is checked with chain.Roots.Add before being accepted.
+// Certificates that cannot be used as trust anchors, or whose SPKI hash is in
+// blockedKeys, are skipped with a warning. When new certificates are added, a
+// new immutable chain.Roots snapshot is built and swapped in so concurrent
+// readers never observe partial updates.
+//
+// Returns the number of certificates accepted by chain.Roots.Add and the
+// number of new certificates added to the pool.
+func (p *PEMCertPool) AddDERs(ders [][]byte) (parsed, added int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	newCerts := make(map[[sha256.Size]byte]*x509.Certificate)
-	for _, cert := range certs {
-		spkiFP := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-		if slices.Contains(p.blockedKeys, spkiFP) {
-			slog.WarnContext(context.Background(), "skipping blocked root certificate", slog.String("spki_fingerprint", hex.EncodeToString(spkiFP[:])))
+	var toAdd [][]byte
+
+	for _, der := range ders {
+		fingerprint := sha256.Sum256(der)
+		if _, ok := p.seen[fingerprint]; ok {
+			parsed++
 			continue
 		}
-		fingerprint := sha256.Sum256(cert.Raw)
-		if _, ok := p.fingerprintToCertMap[fingerprint]; !ok {
-			newCerts[fingerprint] = cert
+
+		// chain.Roots has no standalone validation function and cannot be mutated
+		// while concurrent Verifier.Verify calls hold a reference to p.roots.
+		// Probe with a throwaway Roots so we skip invalid certs and avoid
+		// rebuilding p.roots when no valid new certs are added.
+		if err := new(chain.Roots).Add(der); err != nil {
+			crtsh := fmt.Sprintf("https://crt.sh/?sha256=%x", fingerprint)
+			slog.WarnContext(context.Background(), "error parsing root certificate", slog.String("crtsh", crtsh), slog.Any("error", err))
+			continue
 		}
+		parsed++
+
+		if len(p.blockedKeys) > 0 {
+			spki, ok := extractSPKI(der)
+			if !ok {
+				crtsh := fmt.Sprintf("https://crt.sh/?sha256=%x", fingerprint)
+				slog.WarnContext(context.Background(), "skipping root certificate: failed to extract SPKI", slog.String("crtsh", crtsh))
+				continue
+			}
+			if spkiFP := sha256.Sum256(spki); slices.Contains(p.blockedKeys, spkiFP) {
+				slog.WarnContext(context.Background(), "skipping blocked root certificate", slog.String("spki_fingerprint", hex.EncodeToString(spkiFP[:])))
+				continue
+			}
+		}
+
+		p.seen[fingerprint] = struct{}{}
+		toAdd = append(toAdd, bytes.Clone(der))
 	}
 
-	oldN := len(p.rawCerts)
-	if len(newCerts) > 0 {
-		newPool := p.certPool.Clone()
-		for fingerprint, cert := range newCerts {
-			p.fingerprintToCertMap[fingerprint] = *cert
-			p.rawCerts = append(p.rawCerts, cert)
-			newPool.AddCert(cert)
+	if len(toAdd) > 0 {
+		newRaw := slices.Concat(p.rawCerts, toAdd)
+		newRoots := &chain.Roots{}
+		for _, der := range newRaw {
+			// All certificates in newRaw were already validated by chain.Roots.Add.
+			_ = newRoots.Add(der)
 		}
-		p.certPool = newPool
+		p.rawCerts = newRaw
+		p.roots = newRoots
 	}
-	return len(p.rawCerts) - oldN
-}
 
-// Included indicates whether the given cert is included in the pool.
-func (p *PEMCertPool) Included(cert *x509.Certificate) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	fingerprint := sha256.Sum256(cert.Raw)
-	_, ok := p.fingerprintToCertMap[fingerprint]
-	return ok
+	return parsed, len(toAdd)
 }
 
 // AppendCertsFromPEMs adds certs to the pool from byte slices assumed to contain PEM encoded data.
-// Skips over non certificate blocks in the data, and certificates that don't parse.
-// Returns the total number of certificates that were parsed and added to the pool.
+// Skips over non certificate blocks in the data, and certificates that cannot be loaded as trust anchors.
+// Returns the total number of valid certificates and the number added to the pool.
 func (p *PEMCertPool) AppendCertsFromPEMs(pems ...[]byte) (parsed, added int) {
-	certs := []*x509.Certificate{}
+	var ders [][]byte
 	for _, pemCerts := range pems {
 		for len(pemCerts) > 0 {
 			var block *pem.Block
@@ -117,19 +159,11 @@ func (p *PEMCertPool) AppendCertsFromPEMs(pems ...[]byte) (parsed, added int) {
 			if block.Type != pemCertificateBlockType || len(block.Headers) != 0 {
 				continue
 			}
-
-			cert, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				crtsh := fmt.Sprintf("https://crt.sh/?sha256=%x", sha256.Sum256(block.Bytes))
-				slog.WarnContext(context.Background(), "error parsing PEM certificate", slog.String("crtsh", crtsh), slog.Any("error", err))
-				continue
-			}
-
-			certs = append(certs, cert)
+			ders = append(ders, block.Bytes)
 		}
 	}
 
-	return len(certs), p.AddCerts(certs)
+	return p.AddDERs(ders)
 }
 
 // AppendCertsFromPEMFile adds certs from a file that contains concatenated PEM data.
@@ -145,22 +179,17 @@ func (p *PEMCertPool) AppendCertsFromPEMFile(pemFile string) error {
 	return nil
 }
 
-// Subjects returns a list of the DER-encoded subjects of all of the certificates in the pool.
-func (p *PEMCertPool) Subjects() (res [][]byte) {
+// Roots returns an immutable chain.Roots snapshot safe for concurrent verification.
+// Callers must not call Add on the returned Roots.
+func (p *PEMCertPool) Roots() *chain.Roots {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.certPool.Subjects()
+	return p.roots
 }
 
-// CertPool returns the underlying CertPool.
-func (p *PEMCertPool) CertPool() *lax509.CertPool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.certPool
-}
-
-// RawCertificates returns a list of the raw bytes of certificates that are in this pool
-func (p *PEMCertPool) RawCertificates() []*x509.Certificate {
+// RawCertificates returns the DER-encoded certificates in this pool.
+// Callers must not modify the returned slice or its elements.
+func (p *PEMCertPool) RawCertificates() [][]byte {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.rawCerts

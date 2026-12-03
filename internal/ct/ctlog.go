@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"strings"
 
+	"filippo.io/sunlight/chain"
 	"github.com/transparency-dev/tessera"
 	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
@@ -41,16 +41,16 @@ type Storage interface {
 	Add(context.Context, *ctonly.Entry) (tessera.IndexFuture, error)
 	// DedupFuture fetches the SCT input fields for a duplicate entry from the log.
 	DedupFuture(context.Context, tessera.IndexFuture) (rfc6962.CertificateTimestamp, error)
-	// AddIssuerChain stores every the chain certificate in a content-addressable store under their sha256 hash.
-	AddIssuerChain(context.Context, []*x509.Certificate) error
+	// AddIssuerChain stores every DER-encoded chain certificate in a content-addressable store under its sha256 hash.
+	AddIssuerChain(context.Context, [][]byte) error
 	// Shutdown stops accepting new entries, and waits for accepted entries to be integrated and published.
 	Shutdown(context.Context) error
 }
 
 // ChainValidator provides functions to validate incoming chains.
 type ChainValidator interface {
-	Validate(chain []*x509.Certificate, expectingPrecert bool) ([]*x509.Certificate, error)
-	Roots() []*x509.Certificate
+	Validate(chain [][]byte, expectingPrecert bool) (*chain.Verified, error)
+	Roots() [][]byte
 }
 
 // isValidOrigin returns nil if the origin complies with https://c2sp.org/static-ct-api.

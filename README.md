@@ -254,7 +254,6 @@ depend on them
        - [AWS](/deployment/live/aws/test/)
        - [POSIX](/cmd/tesseract/posix/README.md#codelab)
        - [S3+MySQL](/cmd/tesseract/aws/README.md#s3mysql-codelab)
-     + [Chain parsing with lax509](/internal/lax509/)
 
 ## :raising_hand: FAQ
 
@@ -318,14 +317,11 @@ simply bring up multiple independent TesseraCT stacks. For reliability, each log
 can still be served by multiple TesseraCT _instances_.
 - **Configuration**: TesseraCT is fully configured using flags, and does not
 need a proto config anymore.
-- **Chain parsing**: TesseraCT uses [internal/lax509](./internal/lax509/) to
-validate certificate chains. It is built on top of Go's standard
-[crypto/x509](https://pkg.go.dev/crypto/x509) library, with a minimal set of CT
-specific enhancements. It **does not** use the full `crypto/x509` [fork](https://github.com/google/certificate-transparency-go/tree/master/x509)
-that the CTFE was using. This means that TesseraCT can benefit from the good care
-and attention given to [crypto/x509](https://pkg.go.dev/crypto/x509). **As a
-result, a very small number of chains do not validate anymore, head over to
-`internal/lax509`'s [README](./internal/lax509/README.md) for additional details.**
+- **Chain parsing**: TesseraCT uses [filippo.io/sunlight/chain](https://pkg.go.dev/filippo.io/sunlight/chain)
+to validate certificate chains. It is a purpose-built CT chain verifier and
+**does not** use Go's `crypto/x509` or the full `crypto/x509`
+[fork](https://github.com/google/certificate-transparency-go/tree/master/x509)
+that the CTFE was using.
 
 ## :wrench: Contributing
 

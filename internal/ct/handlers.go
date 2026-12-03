@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -294,13 +293,11 @@ func (r *RateLimits) Dedup(limit float64) {
 	slog.InfoContext(context.Background(), "Configured DedupInFlight limiter", slog.Float64("qps", limit))
 }
 
-// AcceptNotBefore returns true if the provided chain should be accepted, and false otherwise.
-func (r *RateLimits) AcceptNotBefore(ctx context.Context, chain []*x509.Certificate) bool {
-	if len(chain) == 0 {
-		return false
-	}
+// AcceptNotBefore returns true if a submission with the provided notBefore time
+// should be accepted, and false otherwise.
+func (r *RateLimits) AcceptNotBefore(ctx context.Context, notBefore time.Time) bool {
 	if r.notBefore != nil {
-		if age := time.Since(chain[0].NotBefore); age >= r.notBeforeLimit {
+		if age := time.Since(notBefore); age >= r.notBeforeLimit {
 			if r.notBefore.Allow() {
 				return true
 			}
@@ -450,21 +447,17 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 	for _, der := range addChainReq.Chain {
 		opts.RequestLog.addDERToChain(ctx, der)
 	}
-	chain, err := parseChain(addChainReq.Chain)
-	if err != nil {
-		return http.StatusBadRequest, nil, fmt.Errorf("failed to parse add-chain contents: %s", err)
-	}
 
-	chain, err = log.chainValidator.Validate(chain, isPrecert)
+	verified, err := log.chainValidator.Validate(addChainReq.Chain, isPrecert)
 	if err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("failed to verify add-chain contents: %s", err)
 	}
-	for _, cert := range chain {
+	for _, cert := range verified.Chain {
 		opts.RequestLog.addCertToChain(ctx, cert)
 	}
 
-	notBeforeAge.Record(ctx, time.Since(chain[0].NotBefore).Seconds(), metric.WithAttributes(originKey.String(log.origin)))
-	if ok := opts.RateLimits.AcceptNotBefore(ctx, chain); !ok {
+	notBeforeAge.Record(ctx, time.Since(verified.NotBefore).Seconds(), metric.WithAttributes(originKey.String(log.origin)))
+	if ok := opts.RateLimits.AcceptNotBefore(ctx, verified.NotBefore); !ok {
 		w.Header().Add("Retry-After", strconv.Itoa(rand.IntN(5)+1)) // random retry within [1,6) seconds
 		return http.StatusTooManyRequests,
 			[]attribute.KeyValue{tooManyRequestsReasonKey.String("rate_limit_old_cert")},
@@ -476,13 +469,13 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 	nanosPerMilli := int64(time.Millisecond / time.Nanosecond)
 	timeMillis := uint64(opts.TimeSource.Now().UnixNano() / nanosPerMilli)
 
-	entry, err := x509util.EntryFromChain(chain, isPrecert, timeMillis)
+	entry, err := x509util.EntryFromVerified(verified, isPrecert, timeMillis)
 	if err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("failed to build MerkleTreeLeaf: %s", err)
 	}
 	defer x509util.ReturnEntry(entry) // Return entry to the pool once we're done with it.
 
-	if err := log.storage.AddIssuerChain(ctx, chain[1:]); err != nil {
+	if err := log.storage.AddIssuerChain(ctx, verified.Chain[1:]); err != nil {
 		return http.StatusInternalServerError, nil, fmt.Errorf("failed to store issuer chain: %s", err)
 	}
 
@@ -613,11 +606,10 @@ func getRoots(ctx context.Context, opts *HandlerOptions, log *log, w http.Respon
 	_, span := tracer.Start(ctx, "tesseract.getRoots")
 	defer span.End()
 
-	// Pull out the raw certificates from the parsed versions
 	// TODO(phbnf): precompute the answer
-	rawCerts := make([][]byte, 0, len(log.chainValidator.Roots()))
-	for _, cert := range log.chainValidator.Roots() {
-		rawCerts = append(rawCerts, cert.Raw)
+	rawCerts := log.chainValidator.Roots()
+	if rawCerts == nil {
+		rawCerts = [][]byte{}
 	}
 
 	jsonMap := make(map[string]any)

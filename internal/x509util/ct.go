@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"filippo.io/sunlight/chain"
 	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
 
@@ -218,10 +219,44 @@ func newEntryFromPool(fpLen int) *ctonly.Entry {
 	return r
 }
 
+// EntryFromVerified generates an Entry from a chain verified by
+// filippo.io/sunlight/chain and a timestamp.
+//
+// Instances returned by this func should be returned to the pool via ReturnEntry above.
+func EntryFromVerified(verified *chain.Verified, isPrecert bool, timestamp uint64) (*ctonly.Entry, error) {
+	if verified == nil || len(verified.Chain) == 0 {
+		return nil, errors.New("empty verified chain")
+	}
+	if isPrecert && len(verified.TBSCertificate) == 0 {
+		return nil, errors.New("missing TBSCertificate for precertificate")
+	}
+	leaf := newEntryFromPool(len(verified.Chain) - 1)
+	leaf.IsPrecert = isPrecert
+	leaf.Timestamp = timestamp
+
+	for _, c := range verified.Chain[1:] {
+		leaf.FingerprintsChain = append(leaf.FingerprintsChain, sha256.Sum256(c))
+	}
+
+	if !isPrecert {
+		leaf.Certificate = verified.Chain[0]
+		return leaf, nil
+	}
+
+	leaf.Precertificate = verified.Chain[0]
+	leaf.Certificate = verified.TBSCertificate
+	leaf.IssuerKeyHash = verified.IssuerKeyHash[:]
+	return leaf, nil
+}
+
 // EntryFromChain generates an Entry from a chain and timestamp.
 // copied from certificate-transparency-go/serialization.go
 //
 // Instances returned by this func should be returned to the pool via the ReturnEntry func above.
+//
+// TODO: EntryFromChain (along with BuildPrecertTBS, RemoveCTPoison, isPreIssuer,
+// and IsPrecertificate) is now only used by internal/hammer and tests; migrate
+// those callers and remove it.
 func EntryFromChain(chain []*x509.Certificate, isPrecert bool, timestamp uint64) (*ctonly.Entry, error) {
 	leaf := newEntryFromPool(len(chain) - 1)
 	leaf.IsPrecert = isPrecert

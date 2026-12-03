@@ -346,16 +346,24 @@ func TestNewPathHandlers(t *testing.T) {
 	})
 }
 
-func mustParseChain(t *testing.T, isPrecert bool, pemChain []string, root *x509.Certificate, timestamp time.Time) (*ctonly.Entry, []*x509.Certificate) {
+func mustParseChain(t *testing.T, isPrecert bool, pemChain []string, rootDER []byte, timestamp time.Time) (*ctonly.Entry, []*x509.Certificate) {
 	t.Helper()
-	pool := loadCertsIntoPoolOrDie(t, pemChain)
-	leafChain := pool.RawCertificates()
+	root, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate(root): %v", err)
+	}
+	rawChain := chainFromPEMs(t, pemChain...)
+	leafChain := make([]*x509.Certificate, 0, len(rawChain)+1)
+	for _, der := range rawChain {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatalf("x509.ParseCertificate(): %v", err)
+		}
+		leafChain = append(leafChain, c)
+	}
 	if !leafChain[len(leafChain)-1].Equal(root) {
 		// The submitted chain may not include a root, but the generated LogLeaf will.
-		fullChain := make([]*x509.Certificate, len(leafChain)+1)
-		copy(fullChain, leafChain)
-		fullChain[len(leafChain)] = root
-		leafChain = fullChain
+		leafChain = append(leafChain, root)
 	}
 	entry, err := x509util.EntryFromChain(leafChain, isPrecert, uint64(timestamp.UnixMilli()))
 	if err != nil {
@@ -828,10 +836,7 @@ func TestMaxDedupInFlight(t *testing.T) {
 
 func TestRateLimiter(t *testing.T) {
 	certAge := time.Minute
-	cert := &x509.Certificate{
-		NotBefore: time.Now().Add(-certAge),
-	}
-	chain := []*x509.Certificate{cert}
+	notBefore := time.Now().Add(-certAge)
 
 	for _, test := range []struct {
 		name       string
@@ -859,7 +864,7 @@ func TestRateLimiter(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			r := RateLimits{}
 			r.NotBefore(test.age, test.rate)
-			if got := r.AcceptNotBefore(t.Context(), chain); got != test.wantAccept {
+			if got := r.AcceptNotBefore(t.Context(), notBefore); got != test.wantAccept {
 				t.Fatalf("Got %t want %t", got, test.wantAccept)
 			}
 		})
@@ -928,9 +933,7 @@ func TestNotBeforeRateLimit(t *testing.T) {
 func createJSONChain(t *testing.T, p *x509util.PEMCertPool) io.Reader {
 	t.Helper()
 	var req rfc6962.AddChainRequest
-	for _, rawCert := range p.RawCertificates() {
-		req.Chain = append(req.Chain, rawCert.Raw)
-	}
+	req.Chain = append(req.Chain, p.RawCertificates()...)
 
 	var buffer bytes.Buffer
 	// It's tempting to avoid creating and flushing the intermediate writer but it doesn't work
@@ -958,48 +961,19 @@ func loadCertsIntoPoolOrDie(t *testing.T, certs []string) *x509util.PEMCertPool 
 	return pool
 }
 
-// BenchmarkParseChain to see how expensive cert parsing is.
-//
-// go test --bench=BenchmarkParseChain -run='^$' ./internal/ct -v=1 --benchtime=10s
-// goos: linux
-// goarch: amd64
-// pkg: github.com/transparency-dev/tesseract/internal/ct
-// cpu: AMD Ryzen Threadripper PRO 3975WX 32-Cores
-// BenchmarkParseChain
-// BenchmarkParseChain-30            528866             22199 ns/op
-func BenchmarkParseChain(b *testing.B) {
-	chain := pemsToDERChain(b, []string{testdata.PreCertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM})
-	for b.Loop() {
-		_, err := parseChain(chain)
-		if err != nil {
-			b.Fatalf("parseChain: %v", err)
-		}
-	}
-}
-
 // BenchmarkValidateChain to see how expensive cert validating is.
 //
 // go test --bench=BenchmarkValidateChain -run='^$' ./internal/ct -v=1 --benchtime=10s
-// goos: linux
-// goarch: amd64
-// pkg: github.com/transparency-dev/tesseract/internal/ct
-// cpu: AMD Ryzen Threadripper PRO 3975WX 32-Cores
-// BenchmarkValidateChain
-// BenchmarkValidateChain-30           5774           2074281 ns/op
 func BenchmarkValidateChain(b *testing.B) {
 	rawChain := pemsToDERChain(b, []string{testdata.PreCertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM})
-	chain, err := parseChain(rawChain)
-	if err != nil {
-		b.Fatalf("parseChain: %v", err)
-	}
 	r := x509util.NewPEMCertPool()
-	r.AddCerts([]*x509.Certificate{chain[2]})
+	r.AddDERs([][]byte{rawChain[2]})
 	cv := chainValidator{
 		trustedRoots: r,
 	}
 
 	for b.Loop() {
-		_, err := cv.Validate(chain, true)
+		_, err := cv.Validate(rawChain, true)
 		if err != nil {
 			b.Fatalf("Validate: %v", err)
 		}

@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -26,7 +25,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/transparency-dev/tesseract/internal/ccadb"
@@ -62,9 +60,9 @@ type ChainValidationConfig struct {
 	// either currently valid or not yet valid.
 	// TODO(phboneff): evaluate whether we need to keep this one.
 	RejectUnexpired bool
-	// ExtKeyUsages lists Extended Key Usage values that newly submitted
-	// certificates MUST contain. By default all are accepted. The
-	// values specified must be ones known to the x509 package, comma separated.
+	// ExtKeyUsages specifies the Extended Key Usage that newly submitted
+	// certificates MUST contain. Leave empty (default) to allow all EKUs, or set
+	// to "ServerAuth" or "BrandIndicatorForMessageIdentification".
 	ExtKeyUsages string
 	// NotAfterStart defines the start of the range of acceptable NotAfter
 	// values, inclusive.
@@ -74,11 +72,6 @@ type ChainValidationConfig struct {
 	// exclusive.
 	// Leaving this unset implies no upper bound to the range.
 	NotAfterLimit *time.Time
-	// AcceptSHA1 specifies whether cert chains using SHA-1 based signing algorithms
-	// are allowed.
-	// CAUTION: This is a temporary solution and it will eventually be removed.
-	// DO NOT depend on it.
-	AcceptSHA1 bool
 }
 
 // systemTimeSource implements ct.TimeSource.
@@ -152,14 +145,14 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		return nil, fmt.Errorf("'Not After' limit %q before start %q", cfg.NotAfterLimit.Format(time.RFC3339), cfg.NotAfterStart.Format(time.RFC3339))
 	}
 
-	var extKeyUsages []x509.ExtKeyUsage
-	// Filter which extended key usages are allowed.
-	if cfg.ExtKeyUsages != "" {
-		lExtKeyUsages := strings.Split(cfg.ExtKeyUsages, ",")
-		extKeyUsages, err = ct.ParseExtKeyUsages(lExtKeyUsages)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse ExtKeyUsages: %v", err)
-		}
+	// TODO: delete before Beta.
+	if cfg.ExtKeyUsages == "Any" {
+		slog.ErrorContext(ctx, "ExtKeyUsages value is deprecated; leave --ext_key_usages empty to accept all chains", slog.String("value", cfg.ExtKeyUsages))
+		cfg.ExtKeyUsages = ""
+	}
+	extKeyUsage, err := ct.ParseExtKeyUsage(cfg.ExtKeyUsages)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse ExtKeyUsages: %v", err)
 	}
 
 	if cfg.RootsRemoteFetchBackup != nil {
@@ -227,7 +220,7 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		}()
 	}
 
-	cv := ct.NewChainValidator(roots, blockedSPKIs, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, cfg.AcceptSHA1)
+	cv := ct.NewChainValidator(roots, blockedSPKIs, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsage)
 
 	return cv, nil
 }
