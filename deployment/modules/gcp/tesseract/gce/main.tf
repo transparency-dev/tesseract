@@ -55,7 +55,7 @@ module "gce" {
   health_checks                              = var.gce_health_checks
   roots_remote_fetch_url                     = var.roots_remote_fetch_url
   roots_remote_fetch_interval                = var.roots_remote_fetch_interval
-  roots_reject_fingerprints                  = var.roots_reject_fingerprints
+  blocked_spkis                              = var.blocked_spkis
   garbage_collection_interval                = var.garbage_collection_interval
   extra_tesseract_flags                      = var.extra_tesseract_flags
   distribution_policy_zones                  = var.distribution_policy_zones

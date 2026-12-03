@@ -179,8 +179,8 @@ variable "roots_remote_fetch_interval" {
   default     = "0s"
 }
 
-variable "roots_reject_fingerprints" {
-  description = "List of hex-encoded SHA-256 fingerprints of root certificates to reject."
+variable "blocked_spkis" {
+  description = "List of hex-encoded SHA-256 hashes of SubjectPublicKeyInfo values to reject anywhere in a chain."
   type        = list(string)
   default     = []
 }

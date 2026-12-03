@@ -19,7 +19,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
-	"encoding/hex"
 	"encoding/pem"
 	"strings"
 	"testing"
@@ -182,10 +181,7 @@ func TestIsPrecertificate(t *testing.T) {
 }
 
 func TestValidate(t *testing.T) {
-	fakeCARoots, err := x509util.NewPEMCertPool(nil)
-	if err != nil {
-		t.Fatalf("NewPEMCertPool() err=%v", err)
-	}
+	fakeCARoots := x509util.NewPEMCertPool()
 	if parsed, added := fakeCARoots.AppendCertsFromPEMs([]byte(testdata.FakeCACertPEM)); parsed <= 0 || parsed != added {
 		t.Fatal("failed to load fake CA root")
 	}
@@ -299,23 +295,43 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:    "reject-intermediate-by-fingerprint",
-			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr: true,
-			modifyCV: func(v *chainValidator) {
-				interm := pemToCert(t, testdata.FakeIntermediateCertPEM)
-				fp := sha256.Sum256(interm.Raw)
-				v.rejectIntermediates = []string{hex.EncodeToString(fp[:])}
-			},
-		},
-		{
-			desc:    "reject-intermediate-by-spki-fingerprint",
+			desc:    "reject-blocked-intermediate-spki",
 			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
 			wantErr: true,
 			modifyCV: func(v *chainValidator) {
 				interm := pemToCert(t, testdata.FakeIntermediateCertPEM)
 				spkiFP := sha256.Sum256(interm.RawSubjectPublicKeyInfo)
-				v.rejectIntermediates = []string{hex.EncodeToString(spkiFP[:])}
+				v.blockedKeys = [][sha256.Size]byte{spkiFP}
+			},
+		},
+		{
+			desc:    "reject-blocked-root-spki",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr: true,
+			modifyCV: func(v *chainValidator) {
+				root := pemToCert(t, testdata.FakeCACertPEM)
+				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
+				v.blockedKeys = [][sha256.Size]byte{spkiFP}
+			},
+		},
+		{
+			desc:    "reject-blocked-root-spki-inc-root",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM, testdata.FakeCACertPEM}),
+			wantErr: true,
+			modifyCV: func(v *chainValidator) {
+				root := pemToCert(t, testdata.FakeCACertPEM)
+				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
+				v.blockedKeys = [][sha256.Size]byte{spkiFP}
+			},
+		},
+		{
+			desc:    "reject-blocked-leaf-spki",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr: true,
+			modifyCV: func(v *chainValidator) {
+				leaf := pemToCert(t, testdata.LeafSignedByFakeIntermediateCertPEM)
+				spkiFP := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+				v.blockedKeys = [][sha256.Size]byte{spkiFP}
 			},
 		},
 	}
@@ -378,10 +394,7 @@ func TestParseChain(t *testing.T) {
 }
 
 func TestNotAfterRange(t *testing.T) {
-	fakeCARoots, err := x509util.NewPEMCertPool(nil)
-	if err != nil {
-		t.Fatalf("NewPEMCertPool() err=%v", err)
-	}
+	fakeCARoots := x509util.NewPEMCertPool()
 	if parsed, added := fakeCARoots.AppendCertsFromPEMs([]byte(testdata.FakeCACertPEM)); parsed <= 0 || parsed != added {
 		t.Fatal("failed to load fake root")
 	}
@@ -449,10 +462,7 @@ func TestNotAfterRange(t *testing.T) {
 }
 
 func TestRejectExpiredUnexpired(t *testing.T) {
-	fakeCARoots, err := x509util.NewPEMCertPool(nil)
-	if err != nil {
-		t.Fatalf("NewPEMCertPool() err=%v", err)
-	}
+	fakeCARoots := x509util.NewPEMCertPool()
 	// Validity period: Jul 11, 2016 - Jul 11, 2017.
 	if parsed, added := fakeCARoots.AppendCertsFromPEMs([]byte(testdata.FakeCACertPEM)); parsed <= 0 || parsed != added {
 		t.Fatal("failed to load fake root")
@@ -633,10 +643,7 @@ func TestPreIssuedCert(t *testing.T) {
 		testdata.PreIntermediateFromRoot,
 		testdata.CACertPEM}...)
 
-	roots, err := x509util.NewPEMCertPool(nil)
-	if err != nil {
-		t.Fatalf("NewPEMCertPool() err=%v", err)
-	}
+	roots := x509util.NewPEMCertPool()
 	if parsed, added := roots.AppendCertsFromPEMs([]byte(testdata.CACertPEM)); parsed <= 0 || parsed != added {
 		t.Fatalf("failed to parse root cert")
 	}

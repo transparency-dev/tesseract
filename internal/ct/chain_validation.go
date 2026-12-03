@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -69,9 +70,8 @@ func ParseExtKeyUsages(kus []string) ([]x509.ExtKeyUsage, error) {
 type chainValidator struct {
 	// trustedRoots is a pool of certificates that defines the roots the CT log will accept.
 	trustedRoots *x509util.PEMCertPool
-	// rejectIntermediates is a list of hex-encoded SHA-256 fingerprints of intermediate
-	// certificates or their SubjectPublicKeyInfo to reject.
-	rejectIntermediates []string
+	// blockedKeys is a list of SHA-256 SPKI fingerprints to reject anywhere in a chain.
+	blockedKeys [][sha256.Size]byte
 	// currentTime is the time used for checking a certificate's validity period
 	// against. If it's zero then time.Now() is used. Only for testing.
 	// TODO(phboneff): check if I can remove this or align it with the other time definition.
@@ -93,16 +93,16 @@ type chainValidator struct {
 	acceptSHA1 bool
 }
 
-func NewChainValidator(trustedRoots *x509util.PEMCertPool, rejectIntermediates []string, rejectExpired, rejectUnexpired bool, notAfterStart, notAfterLimit *time.Time, extKeyUsages []x509.ExtKeyUsage, acceptSHA1 bool) *chainValidator {
+func NewChainValidator(trustedRoots *x509util.PEMCertPool, blockedKeys [][sha256.Size]byte, rejectExpired, rejectUnexpired bool, notAfterStart, notAfterLimit *time.Time, extKeyUsages []x509.ExtKeyUsage, acceptSHA1 bool) *chainValidator {
 	return &chainValidator{
-		trustedRoots:        trustedRoots,
-		rejectIntermediates: rejectIntermediates,
-		rejectExpired:       rejectExpired,
-		rejectUnexpired:     rejectUnexpired,
-		notAfterStart:       notAfterStart,
-		notAfterLimit:       notAfterLimit,
-		extKeyUsages:        extKeyUsages,
-		acceptSHA1:          acceptSHA1,
+		trustedRoots:    trustedRoots,
+		blockedKeys:     blockedKeys,
+		rejectExpired:   rejectExpired,
+		rejectUnexpired: rejectUnexpired,
+		notAfterStart:   notAfterStart,
+		notAfterLimit:   notAfterLimit,
+		extKeyUsages:    extKeyUsages,
+		acceptSHA1:      acceptSHA1,
 	}
 }
 
@@ -178,10 +178,7 @@ func (cv chainValidator) validate(chain []*x509.Certificate) ([]*x509.Certificat
 		}
 	}
 
-	intermediatePool, err := x509util.NewPEMCertPool(cv.rejectIntermediates)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create intermediate pool: %v", err)
-	}
+	intermediatePool := x509util.NewPEMCertPool()
 	// All but the first cert form part of the intermediate pool
 	if len(chain) > 1 {
 		intermediatePool.AddCerts(chain[1:])
@@ -204,6 +201,10 @@ func (cv chainValidator) validate(chain []*x509.Certificate) ([]*x509.Certificat
 		crtsh[i] = fmt.Sprintf("https://crt.sh/?sha256=%x", sha256.Sum256(c.Raw))
 	}
 
+	if hasBlockedKey(chain, cv.blockedKeys) {
+		return nil, fmt.Errorf("chain contains a blocked SPKI: %s", strings.Join(crtsh, ", "))
+	}
+
 	verifiedChains, err := lax509.Verify(cert, verifyOpts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify chain: %v: %s", err, strings.Join(crtsh, ", "))
@@ -215,14 +216,36 @@ func (cv chainValidator) validate(chain []*x509.Certificate) ([]*x509.Certificat
 
 	// Verify might have found multiple paths to roots. Now we check that we have a path that
 	// uses all the certs in the order they were submitted so as to comply with RFC 6962
-	// requirements detailed in Section 3.1.
+	// requirements detailed in Section 3.1, and does not contain any blocked SPKI.
+	sawBlocked := false
 	for _, verifiedChain := range verifiedChains {
-		if chainsEquivalent(chain, verifiedChain) {
-			return verifiedChain, nil
+		if !chainsEquivalent(chain, verifiedChain) {
+			continue
 		}
+		// chainsEquivalent guarantees len(verifiedChain) >= len(chain) and verifiedChain[:len(chain)] == chain.
+		if hasBlockedKey(verifiedChain[len(chain):], cv.blockedKeys) {
+			sawBlocked = true
+			continue
+		}
+		return verifiedChain, nil
+	}
+	if sawBlocked {
+		return nil, fmt.Errorf("chain contains a blocked SPKI: %s", strings.Join(crtsh, ", "))
 	}
 
 	return nil, fmt.Errorf("cert chains to an accepted root, but no RFC compliant path found when trying to validate chains: %s", strings.Join(crtsh, ", "))
+}
+
+func hasBlockedKey(chain []*x509.Certificate, blockedKeys [][sha256.Size]byte) bool {
+	if len(blockedKeys) == 0 {
+		return false
+	}
+	for _, c := range chain {
+		if slices.Contains(blockedKeys, sha256.Sum256(c.RawSubjectPublicKeyInfo)) {
+			return true
+		}
+	}
+	return false
 }
 
 // Validate is used by add-chain and add-pre-chain. It checks that the supplied

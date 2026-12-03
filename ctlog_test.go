@@ -43,6 +43,66 @@ import (
 	"golang.org/x/mod/sumdb/note"
 )
 
+func TestParseFingerprints(t *testing.T) {
+	tests := []struct {
+		name    string
+		fps     []string
+		want    [][sha256.Size]byte
+		wantErr string
+	}{
+		{
+			name: "valid-empty",
+			fps:  []string{},
+		},
+		{
+			name: "valid-fingerprint",
+			fps:  []string{"0102030405060708090a0B0c0D0e0f101112131415161718191a1b1c1d1e1f20"},
+			want: [][sha256.Size]byte{{
+				0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+				0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+				0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+				0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+			}},
+		},
+		{
+			name:    "invalid-hex",
+			fps:     []string{"not-hex"},
+			wantErr: "invalid",
+		},
+		{
+			name:    "too-short",
+			fps:     []string{"001122"},
+			wantErr: "length",
+		},
+		{
+			name:    "too-long",
+			fps:     []string{strings.Repeat("00", sha256.Size+1)},
+			wantErr: "length",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseFingerprints(tt.fps)
+			if len(tt.wantErr) == 0 {
+				if err != nil {
+					t.Errorf("parseFingerprints() err=%v, want nil", err)
+				}
+				if !slices.Equal(got, tt.want) {
+					t.Errorf("parseFingerprints() = %x, want %x", got, tt.want)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("parseFingerprints(%v) expected error, got nil", tt.fps)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("parseFingerprints(%v) err=%v, want err containing %q", tt.fps, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestNewCertValidationOpts(t *testing.T) {
 	t100 := time.Unix(100, 0)
 	t200 := time.Unix(200, 0)
@@ -139,19 +199,11 @@ func TestNewCertValidationOpts(t *testing.T) {
 			},
 		},
 		{
-			desc:    "invalid-reject-roots",
-			wantErr: "failed to create roots pool",
+			desc:    "invalid-blocked-spkis",
+			wantErr: "failed to parse blocked SPKIs",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
-				RejectRoots:  []string{"invalid-hex"},
-			},
-		},
-		{
-			desc:    "invalid-reject-intermediates",
-			wantErr: "failed to validate rejected intermediates",
-			cvCfg: ChainValidationConfig{
-				RootsPEMFile:        "./internal/testdata/fake-ca.cert",
-				RejectIntermediates: []string{"invalid-hex"},
+				BlockedSPKIs: []string{"invalid-hex"},
 			},
 		},
 	} {
@@ -409,17 +461,26 @@ func (m *memoryRootsStorage) LoadAll(ctx context.Context) ([]storage.KV, error) 
 	return kvs, nil
 }
 
-func TestNewChainValidatorRootsFiltering(t *testing.T) {
+func TestNewChainValidatorRootsBackupAndBlocking(t *testing.T) {
 	fetchInterval := 20 * time.Millisecond
 	fakeRoot := parsePEM(t, testdata.FakeRootCACertPEM)
-	fakeRootDER := fakeRoot.Raw
-	fakeRootSHA256 := sha256.Sum256(fakeRootDER)
+	fakeRootSHA256 := sha256.Sum256(fakeRoot.Raw)
 	fakeRootFingerprint := hex.EncodeToString(fakeRootSHA256[:])
+	fakeRootSPKISHA256 := sha256.Sum256(fakeRoot.RawSubjectPublicKeyInfo)
+	fakeRootSPKIFingerprint := hex.EncodeToString(fakeRootSPKISHA256[:])
+	fakeRootChain := []*x509.Certificate{
+		parsePEM(t, testdata.LeafCertPEM),
+		parsePEM(t, testdata.FakeIntermediateWithPolicyConstraintsCertPEM),
+	}
 
 	caRoot := parsePEM(t, testdata.CACertPEM)
-	caRootDER := caRoot.Raw
-	caRootSHA256 := sha256.Sum256(caRootDER)
+	caRootSHA256 := sha256.Sum256(caRoot.Raw)
 	caRootFingerprint := hex.EncodeToString(caRootSHA256[:])
+	caRootSPKISHA256 := sha256.Sum256(caRoot.RawSubjectPublicKeyInfo)
+	caRootSPKIFingerprint := hex.EncodeToString(caRootSPKISHA256[:])
+	caRootChain := []*x509.Certificate{
+		parsePEM(t, testdata.PrecertPEMValid),
+	}
 
 	for _, tc := range []struct {
 		desc              string
@@ -429,23 +490,27 @@ func TestNewChainValidatorRootsFiltering(t *testing.T) {
 		wantNRoots        int
 		wantRootsFP       []string // Fingerprints we expect to be present
 		wantBackupRootsFP []string // Fingerprints we expect to be present
+		wantFakeRootValid bool
+		wantCARootValid   bool
 	}{
 		{
-			desc: "reject-local-root",
+			desc: "block-local-root",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert", // Contains FakeRootCACertPEM
-				RejectRoots:  []string{fakeRootFingerprint},
+				BlockedSPKIs: []string{fakeRootSPKIFingerprint},
 			},
-			wantNRoots:        0,
-			wantRootsFP:       nil,
+			wantNRoots:        1,
+			wantRootsFP:       []string{fakeRootFingerprint},
 			wantBackupRootsFP: nil,
+			wantFakeRootValid: false,
+			wantCARootValid:   false,
 		},
 		{
-			desc: "reject-remote-root",
+			desc: "block-remote-root",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile:             "./internal/testdata/fake-ca.cert",
 				RootsRemoteFetchInterval: fetchInterval,
-				RejectRoots:              []string{caRootFingerprint}, // Reject the remote one, accept local
+				BlockedSPKIs:             []string{caRootSPKIFingerprint}, // Block the remote one, accept local
 			},
 			rsps: []ccadbRsp{
 				{
@@ -455,16 +520,18 @@ func TestNewChainValidatorRootsFiltering(t *testing.T) {
 					},
 				},
 			},
-			wantNRoots:        1, // Only local FakeRootCACertPEM
-			wantRootsFP:       []string{fakeRootFingerprint},
+			wantNRoots:        2,
+			wantRootsFP:       []string{fakeRootFingerprint, caRootFingerprint},
 			wantBackupRootsFP: []string{caRootFingerprint}, // remote roots are always backed up
+			wantFakeRootValid: true,
+			wantCARootValid:   false,
 		},
 		{
-			desc: "reject-both-roots",
+			desc: "block-both-roots",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile:             "./internal/testdata/fake-ca.cert",
 				RootsRemoteFetchInterval: fetchInterval,
-				RejectRoots:              []string{fakeRootFingerprint, caRootFingerprint},
+				BlockedSPKIs:             []string{fakeRootSPKIFingerprint, caRootSPKIFingerprint},
 			},
 			rsps: []ccadbRsp{
 				{
@@ -474,16 +541,18 @@ func TestNewChainValidatorRootsFiltering(t *testing.T) {
 					},
 				},
 			},
-			wantNRoots:        0,
-			wantRootsFP:       []string{},
+			wantNRoots:        2,
+			wantRootsFP:       []string{fakeRootFingerprint, caRootFingerprint},
 			wantBackupRootsFP: []string{caRootFingerprint}, // remote roots are always backed up
+			wantFakeRootValid: false,
+			wantCARootValid:   false,
 		},
 		{
-			desc: "reject-backup-root",
+			desc: "block-backup-root",
 			cvCfg: ChainValidationConfig{
-				RootsPEMFile:             "./internal/testdata/test_root_ca_cert.pem", // Just to satisfy non-empty check
+				RootsPEMFile:             "./internal/testdata/test_root_ca_cert.pem",
 				RootsRemoteFetchInterval: fetchInterval,
-				RejectRoots:              []string{fakeRootFingerprint},
+				BlockedSPKIs:             []string{fakeRootSPKIFingerprint},
 			},
 			backupRoots: []storage.KV{
 				{
@@ -491,9 +560,29 @@ func TestNewChainValidatorRootsFiltering(t *testing.T) {
 					V: []byte(testdata.FakeRootCACertPEM),
 				},
 			},
-			wantNRoots:        1,                             // Only CACertPEM from file
-			wantRootsFP:       []string{caRootFingerprint},   // CACertPEM fingerprint
-			wantBackupRootsFP: []string{fakeRootFingerprint}, // remote roots are always backed up
+			wantNRoots:        2,
+			wantRootsFP:       []string{caRootFingerprint, fakeRootFingerprint},
+			wantBackupRootsFP: []string{fakeRootFingerprint},
+			wantFakeRootValid: false,
+			wantCARootValid:   true,
+		},
+		{
+			desc: "allow-backup-root",
+			cvCfg: ChainValidationConfig{
+				RootsPEMFile:             "./internal/testdata/test_root_ca_cert.pem",
+				RootsRemoteFetchInterval: fetchInterval,
+			},
+			backupRoots: []storage.KV{
+				{
+					K: []byte(fakeRootFingerprint),
+					V: []byte(testdata.FakeRootCACertPEM),
+				},
+			},
+			wantNRoots:        2,
+			wantRootsFP:       []string{caRootFingerprint, fakeRootFingerprint},
+			wantBackupRootsFP: []string{fakeRootFingerprint},
+			wantFakeRootValid: true,
+			wantCARootValid:   true,
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -548,6 +637,15 @@ func TestNewChainValidatorRootsFiltering(t *testing.T) {
 			if len(gotBackupRootsByFP) > 0 {
 				extra := slices.Collect(maps.Keys(gotBackupRootsByFP))
 				t.Errorf("Backed up roots contains unexpected roots: %v", strings.Join(extra, ", "))
+			}
+
+			_, err = cv.Validate(fakeRootChain, false)
+			if (err == nil) != tc.wantFakeRootValid {
+				t.Errorf("Validate(fakeRootChain) err=%v, wantValid=%t", err, tc.wantFakeRootValid)
+			}
+			_, err = cv.Validate(caRootChain, true)
+			if (err == nil) != tc.wantCARootValid {
+				t.Errorf("Validate(caRootChain) err=%v, wantValid=%t", err, tc.wantCARootValid)
 			}
 		})
 	}

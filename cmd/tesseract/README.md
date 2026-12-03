@@ -35,7 +35,7 @@ following flags to filter submissions.
 
 TesseraCT MUST be configured with a set of roots that it trusts, and will only
 accept certificates that chain up to one of these roots. There are two
-mechanisms to add roots, and one to reject roots:
+mechanisms to add roots:
 
 1. Manually, via a PEM file. Use the `root_pem_file` flag to configure its path.
 Roots from this file are read once at startup, and remain trusted thereafter.
@@ -43,21 +43,20 @@ Roots from this file are read once at startup, and remain trusted thereafter.
 The URL of each endpoint is set via `roots_remote_fetch_url`. This flag
 accepts a single URL, and can be specified multiple times. Roots are first
 fetched at startup, and then every `roots_remote_fetch_interval`. Each time
-roots are fetched from these remote endpoints, newly found roots become trusted,
-if not rejected with `roots_reject_fingerprints`.
+roots are fetched from these remote endpoints, newly found roots become trusted.
 Newly found roots are backed up in the log's storage, under `roots/`. Roots are
 never removed from this directory. Roots in the `roots/` directory are loaded
-once at startup, and remain trusted thereafter unless rejected with
-`roots_reject_fingerprints`. This backup mechanism ensures that the log can start
-with all its roots, even if the remote endpoint is down.
+once at startup, and remain trusted thereafter. This backup mechanism ensures
+that the log can start with all its roots, even if the remote endpoint is down.
 
-Roots which hex-encoded SHA256 or SubjectPublicKeyInfo SHA256 is mentioned in
-`roots_reject_fingerprints` will never be trusted. This flag can be specified multiple times.
+To reject submissions chaining to a specific root (or any intermediate or leaf),
+add its SubjectPublicKeyInfo SHA-256 hash to `blocked_spkis`. Note that blocked
+roots remain listed by `get-roots`, but submissions chaining to them are rejected.
 
 ##### Other filtering
 
-- `intermediates_reject_fingerprints`: Hex-encoded SHA-256 fingerprint of an
-intermediate certificate or its SubjectPublicKeyInfo to reject. May be specified
+- `blocked_spkis`: Hex-encoded SHA-256 hash of a SubjectPublicKeyInfo to reject
+anywhere in a chain (leaf, intermediate, or trust anchor). May be specified
 multiple times.
 - `reject_expired`: If true, TesseraCT rejects expired certificates.
 - `reject_unexpired`: If true, TesseraCT rejects certificates that are either

@@ -67,7 +67,7 @@ locals {
     "-rate_limit_dedup=${var.rate_limit_dedup}",
     length(var.roots_remote_fetch_url) == 0 ? "" : join(" ", formatlist("-roots_remote_fetch_url=%s", var.roots_remote_fetch_url)),
     "-roots_remote_fetch_interval=${var.roots_remote_fetch_interval}",
-    length(var.roots_reject_fingerprints) == 0 ? "" : join(" ", formatlist("-roots_reject_fingerprints=%s", var.roots_reject_fingerprints)),
+    length(var.blocked_spkis) == 0 ? "" : join(" ", formatlist("-blocked_spkis=%s", var.blocked_spkis)),
     var.witness_policy == "" ? "" : "-witness_policy_file=${local.witness_policy_file}",
     length(var.additional_signer_private_key_secret_names) == 0 ? "" : join(" ", formatlist("-additional_signer_private_key_secret_name=%s", var.additional_signer_private_key_secret_names)),
     var.garbage_collection_interval == null ? "" : "-garbage_collection_interval=${var.garbage_collection_interval}",
