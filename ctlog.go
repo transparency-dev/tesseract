@@ -147,7 +147,7 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 
 	// TODO: delete before Beta.
 	if cfg.ExtKeyUsages == "Any" {
-		slog.ErrorContext(ctx, "ExtKeyUsages value is deprecated; leave --ext_key_usages empty to accept all chains", slog.String("value", cfg.ExtKeyUsages))
+		slog.ErrorContext(ctx, "ExtKeyUsages value is deprecated; leave it empty to accept all chains", slog.String("value", cfg.ExtKeyUsages))
 		cfg.ExtKeyUsages = ""
 	}
 	extKeyUsage, err := ct.ParseExtKeyUsage(cfg.ExtKeyUsages)
