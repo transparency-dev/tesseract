@@ -239,7 +239,7 @@ This repository contains:
 depend on them
 1. **Libraries**: enabling the building of [static-ct-api](https://c2sp.org/static-ct-api)
    logs with [Tessera](https://github.com/transparency-dev/tessera):
-   [ctlog](./ctlog.go), [storage](./storage/), ([internal](./internal/))
+   [ctlog](./ctlog.go), [metadata](./metadata/), [storage](./storage/), ([internal](./internal/))
 1. Documentation
      <!--Please, keep this in sync with ./docs/README.md -->
      + [Configuration](/cmd/tesseract/)
