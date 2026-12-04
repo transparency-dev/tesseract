@@ -49,12 +49,11 @@ type ChainValidationConfig struct {
 	// RootsRemoteFetchBackup is a persistent backup storage for roots fetched
 	// remotely.
 	RootsRemoteFetchBackup storage.RootsStorage
-	// RejectRoots is a list of hex-encoded SHA-256 fingerprints of ASN.1 DER
-	// encoded root certificates or their SubjectPublicKeyInfo that should never be trusted.
-	RejectRoots []string
-	// RejectIntermediates is a list of hex-encoded SHA-256 fingerprints of ASN.1 DER
-	// encoded intermediate certificates or their SubjectPublicKeyInfo that should never be trusted.
-	RejectIntermediates []string
+	// BlockedSPKIs is a list of hex-encoded SHA-256 hashes of
+	// SubjectPublicKeyInfo values to reject anywhere in a chain (leaf,
+	// intermediate, or trust anchor). Blocked roots are excluded from
+	// get-roots, and submissions chaining to any blocked SPKI are rejected.
+	BlockedSPKIs []string
 	// RejectExpired controls if true then the certificate validity period will be
 	// checked against the current time during the validation of submissions.
 	// This will cause expired certificates to be rejected.
@@ -103,6 +102,29 @@ var defaultBlockedSPKIs = []string{
 	"92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
 }
 
+// parseFingerprints decodes and deduplicates hex-encoded SHA-256 fingerprints,
+// preserving order.
+func parseFingerprints(fps []string) ([][sha256.Size]byte, error) {
+	seen := make(map[[sha256.Size]byte]struct{}, len(fps))
+	out := make([][sha256.Size]byte, 0, len(fps))
+	for _, f := range fps {
+		b, err := hex.DecodeString(f)
+		if err != nil {
+			return nil, fmt.Errorf("invalid fingerprint %q: %v", f, err)
+		}
+		if len(b) != sha256.Size {
+			return nil, fmt.Errorf("invalid fingerprint length %q: expected %d bytes, got %d", f, sha256.Size, len(b))
+		}
+		fp := [sha256.Size]byte(b)
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		seen[fp] = struct{}{}
+		out = append(out, fp)
+	}
+	return out, nil
+}
+
 // newChainValidator checks that a chain validation config is valid,
 // parses it, and loads resources to validate chains.
 func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.ChainValidator, error) {
@@ -111,17 +133,14 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		return nil, errors.New("empty rootsPemFile")
 	}
 
-	roots, err := x509util.NewPEMCertPool(cfg.RejectRoots)
+	blockedSPKIs, err := parseFingerprints(slices.Concat(defaultBlockedSPKIs, cfg.BlockedSPKIs))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create roots pool: %v", err)
-	}
-	if err := roots.AppendCertsFromPEMFile(cfg.RootsPEMFile); err != nil {
-		return nil, fmt.Errorf("failed to read trusted roots from %q: %v", cfg.RootsPEMFile, err)
+		return nil, fmt.Errorf("failed to parse blocked SPKIs: %v", err)
 	}
 
-	rejectIntermediates := slices.Concat(defaultBlockedSPKIs, cfg.RejectIntermediates)
-	if _, err := x509util.NewPEMCertPool(rejectIntermediates); err != nil {
-		return nil, fmt.Errorf("failed to validate rejected intermediates: %v", err)
+	roots := x509util.NewPEMCertPool(blockedSPKIs...)
+	if err := roots.AppendCertsFromPEMFile(cfg.RootsPEMFile); err != nil {
+		return nil, fmt.Errorf("failed to read trusted roots from %q: %v", cfg.RootsPEMFile, err)
 	}
 
 	if cfg.RejectExpired && cfg.RejectUnexpired {
@@ -208,7 +227,7 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		}()
 	}
 
-	cv := ct.NewChainValidator(roots, rejectIntermediates, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, cfg.AcceptSHA1)
+	cv := ct.NewChainValidator(roots, blockedSPKIs, cfg.RejectExpired, cfg.RejectUnexpired, cfg.NotAfterStart, cfg.NotAfterLimit, extKeyUsages, cfg.AcceptSHA1)
 
 	return cv, nil
 }

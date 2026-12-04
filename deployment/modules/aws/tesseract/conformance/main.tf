@@ -162,7 +162,7 @@ resource "aws_ecs_task_definition" "conformance" {
     "command" : flatten([
       "--http_endpoint=:${local.port}",
       "--roots_pem_file=/bin/test_root_ca_cert.pem",
-      formatlist("--roots_reject_fingerprints=%s", var.roots_reject_fingerprints),
+      formatlist("--blocked_spki=%s", var.blocked_spkis),
       "--origin=ci-static-ct",
       "--path_prefix=ci-static-ct",
       "--bucket=${module.storage.s3_bucket_name}",
