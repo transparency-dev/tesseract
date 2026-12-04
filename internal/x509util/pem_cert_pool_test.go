@@ -15,6 +15,7 @@
 package x509util_test
 
 import (
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"testing"
@@ -138,4 +139,22 @@ func parsePEM(t *testing.T, pemCert string) *x509.Certificate {
 		t.Fatalf("Failed to parse PEM certificate: %v", err)
 	}
 	return cert
+}
+
+func TestPEMCertPoolBlockedSPKIs(t *testing.T) {
+	caCert := parsePEM(t, pemCACert)
+	fakeCACert := parsePEM(t, pemFakeCACert)
+	blockedSPKI := sha256.Sum256(caCert.RawSubjectPublicKeyInfo)
+
+	pool := x509util.NewPEMCertPool(blockedSPKI)
+	parsed, added := pool.AppendCertsFromPEMs([]byte(pemCACert), []byte(pemFakeCACert))
+	if parsed != 2 || added != 1 {
+		t.Fatalf("AppendCertsFromPEMs() = (%d, %d), want (2, 1)", parsed, added)
+	}
+	if pool.Included(caCert) {
+		t.Error("pool.Included(blocked cert) = true, want false")
+	}
+	if !pool.Included(fakeCACert) {
+		t.Error("pool.Included(allowed cert) = false, want true")
+	}
 }

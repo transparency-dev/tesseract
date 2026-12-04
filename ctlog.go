@@ -51,8 +51,8 @@ type ChainValidationConfig struct {
 	RootsRemoteFetchBackup storage.RootsStorage
 	// BlockedSPKIs is a list of hex-encoded SHA-256 hashes of
 	// SubjectPublicKeyInfo values to reject anywhere in a chain (leaf,
-	// intermediate, or trust anchor). Blocked roots remain listed by
-	// get-roots, but submissions chaining to them are rejected.
+	// intermediate, or trust anchor). Blocked roots are excluded from
+	// get-roots, and submissions chaining to any blocked SPKI are rejected.
 	BlockedSPKIs []string
 	// RejectExpired controls if true then the certificate validity period will be
 	// checked against the current time during the validation of submissions.
@@ -126,14 +126,14 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		return nil, errors.New("empty rootsPemFile")
 	}
 
-	roots := x509util.NewPEMCertPool()
-	if err := roots.AppendCertsFromPEMFile(cfg.RootsPEMFile); err != nil {
-		return nil, fmt.Errorf("failed to read trusted roots from %q: %v", cfg.RootsPEMFile, err)
-	}
-
 	blockedSPKIs, err := parseFingerprints(slices.Concat(defaultBlockedSPKIs, cfg.BlockedSPKIs))
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse blocked SPKIs: %v", err)
+	}
+
+	roots := x509util.NewPEMCertPool(blockedSPKIs...)
+	if err := roots.AppendCertsFromPEMFile(cfg.RootsPEMFile); err != nil {
+		return nil, fmt.Errorf("failed to read trusted roots from %q: %v", cfg.RootsPEMFile, err)
 	}
 
 	if cfg.RejectExpired && cfg.RejectUnexpired {

@@ -50,8 +50,8 @@ once at startup, and remain trusted thereafter. This backup mechanism ensures
 that the log can start with all its roots, even if the remote endpoint is down.
 
 To reject submissions chaining to a specific root (or any intermediate or leaf),
-add its SubjectPublicKeyInfo SHA-256 hash to `blocked_spki`. Note that blocked
-roots remain listed by `get-roots`, but submissions chaining to them are rejected.
+add its SubjectPublicKeyInfo SHA-256 hash to `blocked_spki`. Blocked roots are
+excluded from `get-roots`, and submissions chaining to them are rejected.
 
 ##### Other filtering
 

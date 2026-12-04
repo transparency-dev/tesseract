@@ -18,11 +18,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/transparency-dev/tesseract/internal/lax509"
@@ -40,20 +42,25 @@ type PEMCertPool struct {
 	fingerprintToCertMap map[[sha256.Size]byte]x509.Certificate
 	rawCerts             []*x509.Certificate
 	certPool             *lax509.CertPool
+	blockedKeys          [][sha256.Size]byte
 }
 
 // NewPEMCertPool creates a new, empty, instance of PEMCertPool.
-func NewPEMCertPool() *PEMCertPool {
+// Certificates whose SubjectPublicKeyInfo SHA-256 hash is in blockedKeys are
+// skipped when adding certificates to the pool.
+func NewPEMCertPool(blockedKeys ...[sha256.Size]byte) *PEMCertPool {
 	return &PEMCertPool{
 		mu:                   sync.RWMutex{},
 		fingerprintToCertMap: make(map[[sha256.Size]byte]x509.Certificate),
 		certPool:             lax509.NewCertPool(),
+		blockedKeys:          slices.Clone(blockedKeys),
 	}
 }
 
 // AddCerts adds certificates to a pool. certs must not be nil.
 //
 // It uses fingerprint to weed out duplicates and identify new certificates.
+// Certificates whose SPKI hash is in blockedKeys are skipped.
 // If any new certificates is detected, the underlying certPool is cloned,
 // new certs are added, and then pools are swapped.
 func (p *PEMCertPool) AddCerts(certs []*x509.Certificate) int {
@@ -62,6 +69,11 @@ func (p *PEMCertPool) AddCerts(certs []*x509.Certificate) int {
 
 	newCerts := make(map[[sha256.Size]byte]*x509.Certificate)
 	for _, cert := range certs {
+		spkiFP := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		if slices.Contains(p.blockedKeys, spkiFP) {
+			slog.WarnContext(context.Background(), "skipping blocked root certificate", slog.String("spki_fingerprint", hex.EncodeToString(spkiFP[:])))
+			continue
+		}
 		fingerprint := sha256.Sum256(cert.Raw)
 		if _, ok := p.fingerprintToCertMap[fingerprint]; !ok {
 			newCerts[fingerprint] = cert
