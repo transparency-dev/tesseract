@@ -74,8 +74,8 @@ root certificates they chain up to, or their validity date
 By design, Go's [`crypto/x509`](https://pkg.go.dev/crypto/x509) library blocks
 non-standard certificate chains, such as [precertificate chains](https://www.rfc-editor.org/rfc/rfc6962#section-3.1),
 or chains that are not safe to use.
-TesseraCT uses [`internal/lax509`](/internal/lax509/), a lightweight fork of
-Go's [`crypto/x509`](https://pkg.go.dev/crypto/x509) library to parse chains.
+TesseraCT uses [`filippo.io/sunlight/chain`](https://pkg.go.dev/filippo.io/sunlight/chain),
+a purpose-built CT chain verifier, to validate chains.
 
 ## Detailed architecture
 

@@ -202,18 +202,12 @@ First, save the source log URI:
 export SOURCE_LOG_URI=https://ct.googleapis.com/logs/xenon2022
 ```
 
-Then, get fetch the roots the source logs accepts, and edit configs accordingly.
-Two roots that TesseraCT cannot load with the [internal/lax509](/internal/lax509/)
-library need to be removed.
+Then, fetch the roots the source log accepts, and edit configs accordingly.
+Roots that TesseraCT's chain verifier (`filippo.io/sunlight/chain`) cannot load
+as trust anchors are skipped with a warning.
 
 ```bash
-go run github.com/google/certificate-transparency-go/client/ctclient@master get-roots --log_uri=${SOURCE_LOG_URI} --text=false | \
-awk \
-  '/-----BEGIN CERTIFICATE-----/{c=1; pem=$0; show=1; next}
-   c{pem=pem ORS $0}
-   /-----END CERTIFICATE-----/{c=0; if(show) print pem}
-   ($0=="MIIFxDCCBKygAwIBAgIBAzANBgkqhkiG9w0BAQUFADCCAUsxGDAWBgNVBC0DDwBT"||$0=="MIIFVjCCBD6gAwIBAgIQ7is969Qh3hSoYqwE893EATANBgkqhkiG9w0BAQUFADCB"){show=0}' \
-   > /tmp/log_roots.pem
+go run github.com/google/certificate-transparency-go/client/ctclient@master get-roots --log_uri=${SOURCE_LOG_URI} --text=false > /tmp/log_roots.pem
 ```
 
 Run TesseraCT with the same roots:
@@ -253,12 +247,12 @@ go run github.com/google/certificate-transparency-go/preload/preloader@master \
 ```
 
 Since the source and destination log
-[might not be configured the exact same set of roots](/internal/lax509/README.md#Chains),
+might not be configured with the exact same set of roots,
 it is expected to see errors when submitting a certificate chaining to a missing
 root. This is what the error would look like:
 
-```bash
-W0623 11:57:05.122711    6819 handlers.go:168] test-static-ct: AddPreChain handler error: failed to verify add-chain contents: chain failed to validate: x509: certificate signed by unknown authority (possibly because of "x509: cannot verify signature: insecure algorithm SHA1-RSA" while trying to verify candidate authority certificate "Merge Delay Monitor Root")
+```text
+time=2026-12-01T11:57:05.122Z level=WARN msg="handler error" origin=test-static-ct name=AddPreChain error="failed to verify add-chain contents: failed to verify chain: chain: certificate 1: issuer is not a trust anchor: https://crt.sh/?sha256=..."
 ```
 
 <!-- TODO: add fsck instructions -->

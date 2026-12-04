@@ -19,85 +19,77 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
-	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"filippo.io/sunlight/chain"
 	"github.com/transparency-dev/tesseract/internal/testdata"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
 	"github.com/transparency-dev/tesseract/internal/x509util"
 )
 
-func TestParseExtKeyUsages(t *testing.T) {
+func TestParseExtKeyUsage(t *testing.T) {
 	for _, tc := range []struct {
 		desc        string
-		extKeyUsage []string
-		wantEKU     []x509.ExtKeyUsage
+		extKeyUsage string
+		wantEKU     chain.ExtKeyUsage
 		wantErr     bool
 	}{
 		{
 			desc:        "empty",
-			extKeyUsage: []string{},
-			wantEKU:     []x509.ExtKeyUsage{},
+			extKeyUsage: "",
+			wantEKU:     "",
 			wantErr:     false,
 		},
 		{
 			desc:        "valid-single",
-			extKeyUsage: []string{"ServerAuth"},
-			wantEKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			extKeyUsage: "ServerAuth",
+			wantEKU:     chain.ServerAuth,
 			wantErr:     false,
 		},
 		{
-			desc:        "valid-multiple",
-			extKeyUsage: []string{"ServerAuth", "ClientAuth"},
-			wantEKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+			desc:        "valid-bimi",
+			extKeyUsage: "BrandIndicatorForMessageIdentification",
+			wantEKU:     chain.BrandIndicatorForMessageIdentification,
 			wantErr:     false,
+		},
+		{
+			desc:        "multiple-unsupported",
+			extKeyUsage: "ServerAuth,ClientAuth",
+			wantErr:     true,
 		},
 		{
 			desc:        "invalid",
-			extKeyUsage: []string{"InvalidUsage"},
-			wantEKU:     nil,
+			extKeyUsage: "InvalidUsage",
 			wantErr:     true,
 		},
 		{
-			desc:        "mixed",
-			extKeyUsage: []string{"ServerAuth", "InvalidUsage"},
-			wantEKU:     nil,
+			desc:        "unsupported-single",
+			extKeyUsage: "ClientAuth",
 			wantErr:     true,
 		},
 		{
-			desc:        "any",
-			extKeyUsage: []string{"Any"},
-			wantEKU:     nil,
-			wantErr:     false,
-		},
-		{
-			desc:        "any-with-other-usages",
-			extKeyUsage: []string{"Any", "ServerAuth"},
-			wantEKU:     nil,
-			wantErr:     false,
+			desc:        "any-unsupported",
+			extKeyUsage: "Any",
+			wantErr:     true,
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, err := ParseExtKeyUsages(tc.extKeyUsage)
+			got, err := ParseExtKeyUsage(tc.extKeyUsage)
 			if tc.wantErr {
 				if err == nil {
-					t.Errorf("ParseExtKeyUsages(%v) = nil, want error", tc.extKeyUsage)
+					t.Errorf("ParseExtKeyUsage(%q) = nil, want error", tc.extKeyUsage)
 				}
 				return
 			}
 			if err != nil {
-				t.Errorf("ParseExtKeyUsages(%v) = %v, want nil", tc.extKeyUsage, err)
+				t.Errorf("ParseExtKeyUsage(%q) = %v, want nil", tc.extKeyUsage, err)
 			}
-			if len(got) != len(tc.wantEKU) {
-				t.Errorf("ParseExtKeyUsages(%v) = %v, want %v", tc.extKeyUsage, got, tc.wantEKU)
-			}
-			for i, e := range tc.wantEKU {
-				if got[i] != e {
-					t.Errorf("ParseExtKeyUsages(%v) = %v, want %v", tc.extKeyUsage, got, tc.wantEKU)
-				}
+			if got != tc.wantEKU {
+				t.Errorf("ParseExtKeyUsage(%q) = %q, want %q", tc.extKeyUsage, got, tc.wantEKU)
 			}
 		})
 	}
@@ -200,13 +192,23 @@ func TestValidate(t *testing.T) {
 	}
 
 	var tests = []struct {
-		desc          string
-		chain         [][]byte
-		wantErr       bool
-		wantErrSubstr string
-		wantPathLen   int
-		modifyCV      func(v *chainValidator)
+		desc        string
+		chain       [][]byte
+		isPrecert   bool
+		wantErr     bool
+		wantPathLen int
+		modifyCV    func(v *chainValidator)
 	}{
+		{
+			desc:    "empty-chain",
+			chain:   [][]byte{},
+			wantErr: true,
+		},
+		{
+			desc:    "nil-chain",
+			chain:   nil,
+			wantErr: true,
+		},
 		{
 			desc:    "missing-intermediate-cert",
 			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM}),
@@ -267,8 +269,7 @@ func TestValidate(t *testing.T) {
 			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
 			wantErr: true,
 			modifyCV: func(v *chainValidator) {
-				// reject cert without ExtKeyUsageEmailProtection
-				v.extKeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection}
+				v.extKeyUsage = chain.BrandIndicatorForMessageIdentification
 			},
 		},
 		{
@@ -276,31 +277,31 @@ func TestValidate(t *testing.T) {
 			chain:       pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
 			wantPathLen: 3,
 			modifyCV: func(v *chainValidator) {
-				v.extKeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+				v.extKeyUsage = chain.ServerAuth
 			},
 		},
 		{
-			desc:    "reject-eku-not-present-in-precert",
-			chain:   pemsToDERChain(t, []string{testdata.RealPrecertWithEKUPEM}),
-			wantErr: true,
+			desc:      "reject-eku-not-present-in-precert",
+			chain:     pemsToDERChain(t, []string{testdata.RealPrecertWithEKUPEM}),
+			isPrecert: true,
+			wantErr:   true,
 			modifyCV: func(v *chainValidator) {
-				// reject cert without ExtKeyUsageEmailProtection
-				v.extKeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection}
+				v.extKeyUsage = chain.BrandIndicatorForMessageIdentification
 			},
 		},
 		{
 			desc:        "allow-eku-present-in-precert",
 			chain:       pemsToDERChain(t, []string{testdata.RealPrecertWithEKUPEM}),
+			isPrecert:   true,
 			wantPathLen: 2,
 			modifyCV: func(v *chainValidator) {
-				v.extKeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+				v.extKeyUsage = chain.ServerAuth
 			},
 		},
 		{
-			desc:          "reject-blocked-intermediate-spki",
-			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr:       true,
-			wantErrSubstr: spkiHex(t, testdata.FakeIntermediateCertPEM),
+			desc:    "reject-blocked-intermediate-spki",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr: true,
 			modifyCV: func(v *chainValidator) {
 				interm := pemToCert(t, testdata.FakeIntermediateCertPEM)
 				spkiFP := sha256.Sum256(interm.RawSubjectPublicKeyInfo)
@@ -308,10 +309,9 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:          "reject-blocked-root-spki",
-			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr:       true,
-			wantErrSubstr: spkiHex(t, testdata.FakeCACertPEM),
+			desc:    "reject-blocked-root-spki",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr: true,
 			modifyCV: func(v *chainValidator) {
 				root := pemToCert(t, testdata.FakeCACertPEM)
 				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
@@ -319,10 +319,9 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:          "reject-blocked-root-spki-inc-root",
-			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM, testdata.FakeCACertPEM}),
-			wantErr:       true,
-			wantErrSubstr: spkiHex(t, testdata.FakeCACertPEM),
+			desc:    "reject-blocked-root-spki-inc-root",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM, testdata.FakeCACertPEM}),
+			wantErr: true,
 			modifyCV: func(v *chainValidator) {
 				root := pemToCert(t, testdata.FakeCACertPEM)
 				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
@@ -330,15 +329,25 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:          "reject-blocked-leaf-spki",
-			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr:       true,
-			wantErrSubstr: spkiHex(t, testdata.LeafSignedByFakeIntermediateCertPEM),
+			desc:    "reject-blocked-leaf-spki",
+			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr: true,
 			modifyCV: func(v *chainValidator) {
 				leaf := pemToCert(t, testdata.LeafSignedByFakeIntermediateCertPEM)
 				spkiFP := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
 				v.blockedKeys = [][sha256.Size]byte{spkiFP}
 			},
+		},
+		{
+			desc:    "precert-submitted-as-cert",
+			chain:   pemsToDERChain(t, []string{testdata.PrecertPEMValid}),
+			wantErr: true,
+		},
+		{
+			desc:      "cert-submitted-as-precert",
+			chain:     pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			isPrecert: true,
+			wantErr:   true,
 		},
 	}
 	for _, test := range tests {
@@ -347,58 +356,50 @@ func TestValidate(t *testing.T) {
 			if test.modifyCV != nil {
 				test.modifyCV(&cvv)
 			}
-			chain, err := parseChain(test.chain)
-			if err != nil {
-				t.Fatalf("parseChain()=%v", err)
-			}
-			gotPath, err := cvv.validate(chain)
+			got, err := cvv.Validate(test.chain, test.isPrecert)
 			if err != nil {
 				if !test.wantErr {
-					t.Errorf("chainValidator.validate()=%v,%v; want _,nil", gotPath, err)
-				} else if test.wantErrSubstr != "" && !strings.Contains(err.Error(), test.wantErrSubstr) {
-					t.Errorf("chainValidator.validate() error = %q; want substring %q", err, test.wantErrSubstr)
+					t.Errorf("chainValidator.Validate()=%v,%v; want _,nil", got, err)
 				}
 				return
 			}
 			if test.wantErr {
-				t.Errorf("chainValidator.validate()=%v,%v; want _,non-nil", gotPath, err)
+				t.Errorf("chainValidator.Validate()=%v,%v; want _,non-nil", got, err)
 				return
 			}
-			if len(gotPath) != test.wantPathLen {
-				t.Errorf("|chainValidator.validate()|=%d; want %d", len(gotPath), test.wantPathLen)
-				for _, c := range gotPath {
-					t.Logf("Subject: %s Issuer: %s", c.Subject, c.Issuer)
-				}
+			if len(got.Chain) != test.wantPathLen {
+				t.Errorf("|chainValidator.Validate()|=%d; want %d", len(got.Chain), test.wantPathLen)
 			}
 		})
 	}
-}
 
-func TestParseChain(t *testing.T) {
-	for _, test := range []struct {
-		desc        string
-		chain       [][]byte
-		wantErr     bool
-		wantPathLen int
-	}{
-		{
-			desc:    "empty-chain",
-			chain:   [][]byte{},
-			wantErr: true,
-		},
-		{
-			desc:    "nil-chain",
-			chain:   nil,
-			wantErr: true,
-		},
-	} {
-		t.Run(test.desc, func(t *testing.T) {
-			_, err := parseChain(test.chain)
-			if gotErr := err != nil; gotErr != test.wantErr {
-				t.Fatalf("parseChain()=%v; want err %t", err, test.wantErr)
+	t.Run("chain-too-long-truncates-crtsh", func(t *testing.T) {
+		const n = maxCrtShLinks + 3
+		oversized := make([][]byte, n)
+		for i := range oversized {
+			oversized[i] = []byte{byte(i)}
+		}
+		_, err := cv.Validate(oversized, false)
+		if err == nil {
+			t.Fatalf("Validate(%d certs) = nil, want error", n)
+		}
+		got := err.Error()
+		const half = maxCrtShLinks / 2
+		wantOmitted := fmt.Sprintf("... (%d omitted)", n-2*half)
+		if !strings.Contains(got, wantOmitted) {
+			t.Errorf("Validate(%d certs) error = %q, want %q", n, got, wantOmitted)
+		}
+		if count := strings.Count(got, "https://crt.sh/?sha256="); count != 2*half {
+			t.Errorf("Validate(%d certs) error has %d crt.sh links, want %d", n, count, 2*half)
+		}
+		for i, c := range oversized {
+			link := fmt.Sprintf("https://crt.sh/?sha256=%x", sha256.Sum256(c))
+			wantPresent := i < half || i >= n-half
+			if strings.Contains(got, link) != wantPresent {
+				t.Errorf("cert %d link present = %t, want %t", i, !wantPresent, wantPresent)
 			}
-		})
-	}
+		}
+	})
 }
 
 func TestNotAfterRange(t *testing.T) {
@@ -445,25 +446,22 @@ func TestNotAfterRange(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.desc, func(t *testing.T) {
+			cvv := cv
 			if !test.notAfterStart.IsZero() {
-				cv.notAfterStart = &test.notAfterStart
+				cvv.notAfterStart = &test.notAfterStart
 			}
 			if !test.notAfterLimit.IsZero() {
-				cv.notAfterLimit = &test.notAfterLimit
+				cvv.notAfterLimit = &test.notAfterLimit
 			}
-			chain, err := parseChain(test.chain)
-			if err != nil {
-				t.Fatalf("parseChain()=%v", err)
-			}
-			gotPath, err := cv.validate(chain)
+			got, err := cvv.Validate(test.chain, false)
 			if err != nil {
 				if !test.wantErr {
-					t.Errorf("chainValidate.validate()=%v,%v; want _,nil", gotPath, err)
+					t.Errorf("chainValidator.Validate()=%v,%v; want _,nil", got, err)
 				}
 				return
 			}
 			if test.wantErr {
-				t.Errorf("chainValidate.validate()=%v,%v; want _,non-nil", gotPath, err)
+				t.Errorf("chainValidator.Validate()=%v,%v; want _,non-nil", got, err)
 			}
 		})
 	}
@@ -477,13 +475,9 @@ func TestRejectExpiredUnexpired(t *testing.T) {
 	}
 	// Validity period: May 13, 2016 - Jul 12, 2019.
 	derChain := pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM})
-	chain, err := parseChain(derChain)
-	if err != nil {
-		t.Fatalf("parseChain()=%v", err)
-	}
 	cv := chainValidator{
 		trustedRoots: fakeCARoots,
-		extKeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		extKeyUsage:  chain.ServerAuth,
 	}
 	beforeValidPeriod := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
 	currentValidPeriod := time.Date(2017, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -571,15 +565,15 @@ func TestRejectExpiredUnexpired(t *testing.T) {
 			cv.currentTime = tc.now
 			cv.rejectExpired = tc.rejectExpired
 			cv.rejectUnexpired = tc.rejectUnexpired
-			_, err := cv.validate(chain)
+			_, err := cv.Validate(derChain, false)
 			if err != nil {
 				if len(tc.wantErr) == 0 {
-					t.Errorf("chainValidate.validate()=_,%v; want _,nil", err)
+					t.Errorf("chainValidator.Validate()=_,%v; want _,nil", err)
 				} else if !strings.Contains(err.Error(), tc.wantErr) {
-					t.Errorf("chainValidate.validate()=_,%v; want err containing %q", err, tc.wantErr)
+					t.Errorf("chainValidator.Validate()=_,%v; want err containing %q", err, tc.wantErr)
 				}
 			} else if len(tc.wantErr) != 0 {
-				t.Errorf("chainValidate.validate()=_,nil; want err containing %q", tc.wantErr)
+				t.Errorf("chainValidator.Validate()=_,nil; want err containing %q", tc.wantErr)
 			}
 		})
 	}
@@ -645,6 +639,10 @@ func chainFromPEMs(t *testing.T, pems ...string) [][]byte {
 }
 
 // Validate a chain including a pre-issuer.
+// Precertificate Signing Certificates are not supported for precertificates by
+// filippo.io/sunlight/chain (allowed by static-ct-api@v1.1.0 and sunset by
+// CA/B Forum Ballot SC-092), whereas a regular certificate issued by one is
+// accepted when no EKU is required so any misissuance remains observable.
 func TestPreIssuedCert(t *testing.T) {
 	rawChain := chainFromPEMs(t, []string{
 		testdata.PreCertFromPreIntermediate,
@@ -657,21 +655,27 @@ func TestPreIssuedCert(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		desc  string
-		eku   []x509.ExtKeyUsage
-		chain [][]byte
+		desc      string
+		eku       chain.ExtKeyUsage
+		chain     [][]byte
+		isPrecert bool
+		wantErr   string
 	}{
 		{
-			desc:  "no EKU specified",
-			chain: rawChain,
+			desc:      "precert no EKU specified",
+			chain:     rawChain,
+			isPrecert: true,
+			wantErr:   "Precertificate Signing Certificates are not supported",
 		}, {
-			desc:  "EKU ServerAuth",
-			eku:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-			chain: rawChain,
+			desc:      "precert EKU ServerAuth",
+			eku:       chain.ServerAuth,
+			chain:     rawChain,
+			isPrecert: true,
+			wantErr:   "Precertificate Signing Certificates are not supported",
 		}, {
 			// This shouldn't happen with production intermediates, but should
 			// be transparently discoverable in CT logs if it ever happens, so
-			// we allow them in.
+			// we allow them in when no EKU is required.
 			desc: "pre-intermediate issues end-cert",
 			chain: chainFromPEMs(t, []string{
 				testdata.CertFromPreIntermediate,
@@ -682,25 +686,18 @@ func TestPreIssuedCert(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			cv := chainValidator{
 				trustedRoots: roots,
-				extKeyUsages: tc.eku,
+				extKeyUsage:  tc.eku,
 			}
-			chain, err := parseChain(tc.chain)
+			_, err := cv.Validate(tc.chain, tc.isPrecert)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
+				}
+				return
+			}
 			if err != nil {
-				t.Fatalf("parseChain()=%v", err)
-			}
-			chain, err = cv.validate(chain)
-			if err != nil {
-				t.Fatalf("failed to chainValidate.validate: %v", err)
-			}
-			for i, c := range chain {
-				t.Logf("chain[%d] = \n%s", i, c.Subject)
+				t.Fatalf("Validate() = %v, want nil", err)
 			}
 		})
 	}
-}
-
-func spkiHex(t *testing.T, certPEM string) string {
-	t.Helper()
-	fp := sha256.Sum256(pemToCert(t, certPEM).RawSubjectPublicKeyInfo)
-	return hex.EncodeToString(fp[:])
 }

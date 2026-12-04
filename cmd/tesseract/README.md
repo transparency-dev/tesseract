@@ -28,8 +28,13 @@ The chain may be [deduplicated using TesseraCT's and Tessera's antispam features
 
 #### Chain filtering
 
-Which chains will be accepted by TesseraCT can be controlled by setting the
-following flags to filter submissions.
+Chain verification is performed by
+[`filippo.io/sunlight/chain`](https://pkg.go.dev/filippo.io/sunlight/chain),
+which restricts accepted roots and submitted chains to RSA and ECDSA keys and
+signatures, unconditionally verifies SHA-1 signatures, and rejects precertificates
+issued by Precertificate Signing Certificates (per CA/B Forum Ballot SC-092 and
+`static-ct-api@v1.1.0`). Which chains are accepted can be further controlled by
+setting the following flags to filter submissions.
 
 ##### Roots
 
@@ -79,9 +84,9 @@ specified multiple times.
 - `reject_expired`: If true, TesseraCT rejects expired certificates.
 - `reject_unexpired`: If true, TesseraCT rejects certificates that are either
 currently valid or not yet valid.
-- `ext_key_usages`: A list of comma separated [Extended Key Usages (EKU) from x509](https://pkg.go.dev/crypto/x509#ExtKeyUsage).
-Certificates which DO NOT include one or more of these EKUs to be accepted. If
-empty, no filtering is applied.
+- `ext_key_usages`: Extended Key Usage required on submitted certificates. Leave
+empty (default) to allow all, or set to `ServerAuth` or
+`BrandIndicatorForMessageIdentification`.
 - `not_after_start`: Start of the range of acceptable NotAfter values,
 inclusive. Leaving this unset or empty implies no lower bound to the range.
 RFC3339 format, e.g: `2024-01-02T15:04:05Z`.
@@ -89,10 +94,6 @@ RFC3339 format, e.g: `2024-01-02T15:04:05Z`.
 strictly _before_ `not_after_limit` will be accepted. Leaving this unset or empty
 means no upper bound on the accepted range. RFC3339 format, e.g:
 `2024-01-02T15:04:05Z`.
-- `accept_sha1_signing_algorithms`: If true, allow chains that use SHA-1 based
-signing algorithms. This flag is a temporary solution to allow chains submitted
-by Chrome's Merge Delay Monitor Root. It will eventually be removed and chains
-using such algorithms will be rejected.
 - `rate_limit_old_not_before`: This optional flag can be set define a limit on how
 many "old" certificates and precertificates will be accepted per second.
 The flag value should be of the form `<age>:<limit>`, where `<limit>` is a

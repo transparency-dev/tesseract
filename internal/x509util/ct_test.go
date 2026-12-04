@@ -29,6 +29,9 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/sunlight/chain"
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/transparency-dev/tessera/ctonly"
 	"github.com/transparency-dev/tesseract/internal/testdata"
 	"github.com/transparency-dev/tesseract/internal/types/rfc6962"
@@ -703,6 +706,109 @@ func TestRemoveCTPoison(t *testing.T) {
 		} else if !bytes.Equal(got, want) {
 			t.Errorf("RemoveCTPoison(%s)=%s,nil; want %s,nil", test.name, hex.EncodeToString(got), test.want)
 		}
+	}
+}
+
+func TestEntryFromVerified(t *testing.T) {
+	decode := func(p string) *x509.Certificate {
+		t.Helper()
+		block, _ := pem.Decode([]byte(p))
+		if block == nil {
+			t.Fatal("failed to decode PEM")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+
+	root := decode(testdata.CACertPEM)
+	intermediate := decode(testdata.IntermediateFromRoot)
+	leafCert := decode(testdata.CertFromIntermediate)
+	precert := decode(testdata.PreCertFromIntermediate)
+
+	roots := &chain.Roots{}
+	if err := roots.Add(root.Raw); err != nil {
+		t.Fatalf("roots.Add(): %v", err)
+	}
+	v := &chain.Verifier{Roots: roots}
+
+	const timestamp = uint64(123456789)
+
+	for _, tc := range []struct {
+		name      string
+		certs     []*x509.Certificate
+		isPrecert bool
+	}{
+		{
+			name:      "cert",
+			certs:     []*x509.Certificate{leafCert, intermediate, root},
+			isPrecert: false,
+		},
+		{
+			name:      "root-only",
+			certs:     []*x509.Certificate{root},
+			isPrecert: false,
+		},
+		{
+			name:      "precert",
+			certs:     []*x509.Certificate{precert, intermediate, root},
+			isPrecert: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := make([][]byte, len(tc.certs))
+			for i, c := range tc.certs {
+				raw[i] = c.Raw
+			}
+			verified, err := v.Verify(raw, tc.isPrecert)
+			if err != nil {
+				t.Fatalf("Verify(): %v", err)
+			}
+			got, err := EntryFromVerified(verified, tc.isPrecert, timestamp)
+			if err != nil {
+				t.Fatalf("EntryFromVerified(): %v", err)
+			}
+			defer ReturnEntry(got)
+
+			want, err := EntryFromChain(tc.certs, tc.isPrecert, timestamp)
+			if err != nil {
+				t.Fatalf("EntryFromChain(): %v", err)
+			}
+			defer ReturnEntry(want)
+
+			if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("EntryFromVerified() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		verified  *chain.Verified
+		isPrecert bool
+	}{
+		{
+			name:     "nil-verified",
+			verified: nil,
+		},
+		{
+			name:     "empty-chain",
+			verified: &chain.Verified{},
+		},
+		{
+			name:      "precert-missing-tbs",
+			verified:  &chain.Verified{Chain: [][]byte{precert.Raw}},
+			isPrecert: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := EntryFromVerified(tc.verified, tc.isPrecert, timestamp); err == nil {
+				ReturnEntry(got)
+				t.Errorf("EntryFromVerified() = %+v, nil; want error", got)
+			}
+		})
 	}
 }
 

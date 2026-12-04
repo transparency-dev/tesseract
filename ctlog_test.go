@@ -162,19 +162,19 @@ func TestNewCertValidationOpts(t *testing.T) {
 				ExtKeyUsages: "wrong_usage"},
 		},
 		{
-			desc:    "unknown-ext-key-usage-2",
+			desc:    "unsupported-ext-key-usage",
 			wantErr: "unknown extended key usage",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
-				ExtKeyUsages: "ClientAuth,ServerAuth,TimeStomping",
+				ExtKeyUsages: "ClientAuth",
 			},
 		},
 		{
-			desc:    "unknown-ext-key-usage-3",
+			desc:    "unsupported-ext-key-usage-any",
 			wantErr: "unknown extended key usage",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
-				ExtKeyUsages: "Any ",
+				ExtKeyUsages: "Any",
 			},
 		},
 		{
@@ -196,7 +196,22 @@ func TestNewCertValidationOpts(t *testing.T) {
 			desc: "ok-ext-key-usages",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
-				ExtKeyUsages: "ServerAuth,ClientAuth,OCSPSigning",
+				ExtKeyUsages: "ServerAuth",
+			},
+		},
+		{
+			desc: "ok-ext-key-usages-bimi",
+			cvCfg: ChainValidationConfig{
+				RootsPEMFile: "./internal/testdata/fake-ca.cert",
+				ExtKeyUsages: "BrandIndicatorForMessageIdentification",
+			},
+		},
+		{
+			desc:    "multiple-ext-key-usages",
+			wantErr: "unknown extended key usage",
+			cvCfg: ChainValidationConfig{
+				RootsPEMFile: "./internal/testdata/fake-ca.cert",
+				ExtKeyUsages: "ServerAuth,ClientAuth",
 			},
 		},
 		{
@@ -491,9 +506,9 @@ func TestNewChainValidatorRootsBackupAndBlocking(t *testing.T) {
 	fakeRootFingerprint := hex.EncodeToString(fakeRootSHA256[:])
 	fakeRootSPKISHA256 := sha256.Sum256(fakeRoot.RawSubjectPublicKeyInfo)
 	fakeRootSPKIFingerprint := hex.EncodeToString(fakeRootSPKISHA256[:])
-	fakeRootChain := []*x509.Certificate{
-		parsePEM(t, testdata.LeafCertPEM),
-		parsePEM(t, testdata.FakeIntermediateWithPolicyConstraintsCertPEM),
+	fakeRootChain := [][]byte{
+		parsePEM(t, testdata.LeafCertPEM).Raw,
+		parsePEM(t, testdata.FakeIntermediateWithPolicyConstraintsCertPEM).Raw,
 	}
 
 	caRoot := parsePEM(t, testdata.CACertPEM)
@@ -501,8 +516,8 @@ func TestNewChainValidatorRootsBackupAndBlocking(t *testing.T) {
 	caRootFingerprint := hex.EncodeToString(caRootSHA256[:])
 	caRootSPKISHA256 := sha256.Sum256(caRoot.RawSubjectPublicKeyInfo)
 	caRootSPKIFingerprint := hex.EncodeToString(caRootSPKISHA256[:])
-	caRootChain := []*x509.Certificate{
-		parsePEM(t, testdata.PrecertPEMValid),
+	caRootChain := [][]byte{
+		parsePEM(t, testdata.PrecertPEMValid).Raw,
 	}
 
 	for _, tc := range []struct {
@@ -631,7 +646,7 @@ func TestNewChainValidatorRootsBackupAndBlocking(t *testing.T) {
 			for _, wantFP := range tc.wantRootsFP {
 				found := false
 				for _, r := range roots {
-					sha := sha256.Sum256(r.Raw)
+					sha := sha256.Sum256(r)
 					if hex.EncodeToString(sha[:]) == wantFP {
 						found = true
 						break

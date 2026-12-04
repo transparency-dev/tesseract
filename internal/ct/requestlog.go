@@ -42,10 +42,10 @@ type requestLog interface {
 	// have not been checked for validity. Calls will be in order of the
 	// certificates as presented in the request with the root last.
 	addDERToChain(context.Context, []byte)
-	// addCertToChain will be called once for each certificate in the chain
-	// after it has been parsed and verified. Calls will be in order of the
+	// addCertToChain will be called once for each DER-encoded certificate in
+	// the chain after it has been verified. Calls will be in order of the
 	// certificates as presented in the request with the root last.
-	addCertToChain(context.Context, *x509.Certificate)
+	addCertToChain(context.Context, []byte)
 	// issueSCT will be called once when the server is about to issue an SCT to a
 	// client. This should not be called if the submission process fails before an
 	// SCT could be presented to a client, even if this is unrelated to
@@ -80,8 +80,18 @@ func (dlr *DefaultRequestLog) addDERToChain(ctx context.Context, d []byte) {
 }
 
 // addCertToChain logs some issuer / subject / timing fields from a
-// certificate that is part of a submitted chain.
-func (dlr *DefaultRequestLog) addCertToChain(ctx context.Context, cert *x509.Certificate) {
+// certificate that is part of a submitted chain when extreme logging is enabled.
+func (dlr *DefaultRequestLog) addCertToChain(ctx context.Context, der []byte) {
+	if !slog.Default().Enabled(ctx, logger.LevelExtreme) {
+		return
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		logger.ExtremeContext(ctx, "RL: Cert (unparsable by crypto/x509)",
+			slog.String("der", hex.EncodeToString(der)),
+			slog.Any("error", err))
+		return
+	}
 	logger.ExtremeContext(ctx, "RL: Cert",
 		slog.String("subject", cert.Subject.String()),
 		slog.String("issuer", cert.Issuer.String()),

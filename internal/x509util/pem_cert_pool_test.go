@@ -15,11 +15,21 @@
 package x509util_test
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
+	"filippo.io/sunlight/chain"
 	"github.com/transparency-dev/tesseract/internal/x509util"
 )
 
@@ -84,45 +94,44 @@ func TestAppendCertsFromPEMs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			p := x509util.NewPEMCertPool()
 			gotParsed, gotAdded := p.AppendCertsFromPEMs(tt.pems...)
-			poolLen := len(p.Subjects())
+			poolLen := len(p.RawCertificates())
 			if gotParsed != tt.wantParsed || gotAdded != tt.wantAdded {
 				t.Errorf("AppendCertsFromPEMs() = (%v, %v), want (%v, %v)", gotParsed, gotAdded, tt.wantParsed, tt.wantAdded)
 			}
 			if gotAdded != poolLen {
-				t.Errorf("AppendCertsFromPEMs added %v certs, but pool on has %v certs)", gotAdded, poolLen)
+				t.Errorf("AppendCertsFromPEMs added %v certs, but pool only has %v certs", gotAdded, poolLen)
 			}
 		})
 	}
 }
 
-func TestIncluded(t *testing.T) {
-	certs := [2]*x509.Certificate{parsePEM(t, pemCACert), parsePEM(t, pemFakeCACert)}
-
-	// Note: tests are cumulative
-	tests := []struct {
-		cert *x509.Certificate
-		want [2]bool
-	}{
-		{cert: nil, want: [2]bool{false, false}},
-		{cert: nil, want: [2]bool{false, false}},
-		{cert: certs[0], want: [2]bool{true, false}},
-		{cert: nil, want: [2]bool{true, false}},
-		{cert: certs[0], want: [2]bool{true, false}},
-		{cert: certs[1], want: [2]bool{true, true}},
-		{cert: nil, want: [2]bool{true, true}},
-		{cert: certs[1], want: [2]bool{true, true}},
-	}
+func TestAddDERs(t *testing.T) {
+	c0 := parsePEM(t, pemCACert).Raw
+	c1 := parsePEM(t, pemFakeCACert).Raw
 
 	pool := x509util.NewPEMCertPool()
-	for _, test := range tests {
-		if test.cert != nil {
-			pool.AddCerts([]*x509.Certificate{test.cert})
+
+	// Cumulative calls to AddDERs verify cross-call deduplication via p.seen.
+	steps := []struct {
+		ders       [][]byte
+		wantParsed int
+		wantAdded  int
+		wantRaw    [][]byte
+	}{
+		{ders: nil, wantParsed: 0, wantAdded: 0, wantRaw: [][]byte{}},
+		{ders: [][]byte{c0}, wantParsed: 1, wantAdded: 1, wantRaw: [][]byte{c0}},
+		{ders: [][]byte{c0}, wantParsed: 1, wantAdded: 0, wantRaw: [][]byte{c0}},
+		{ders: [][]byte{c0, c1, c1}, wantParsed: 3, wantAdded: 1, wantRaw: [][]byte{c0, c1}},
+		{ders: [][]byte{c1}, wantParsed: 1, wantAdded: 0, wantRaw: [][]byte{c0, c1}},
+	}
+
+	for i, step := range steps {
+		gotParsed, gotAdded := pool.AddDERs(step.ders)
+		if gotParsed != step.wantParsed || gotAdded != step.wantAdded {
+			t.Errorf("step %d: AddDERs() = (%d, %d), want (%d, %d)", i, gotParsed, gotAdded, step.wantParsed, step.wantAdded)
 		}
-		for i, cert := range certs {
-			got := pool.Included(cert)
-			if got != test.want[i] {
-				t.Errorf("pool.Included(cert[%d])=%v, want %v", i, got, test.want[i])
-			}
+		if got := pool.RawCertificates(); !slices.EqualFunc(got, step.wantRaw, bytes.Equal) {
+			t.Errorf("step %d: RawCertificates() has %d certs, want %d matching expected DERs", i, len(got), len(step.wantRaw))
 		}
 	}
 }
@@ -151,10 +160,77 @@ func TestPEMCertPoolBlockedSPKIs(t *testing.T) {
 	if parsed != 2 || added != 1 {
 		t.Fatalf("AppendCertsFromPEMs() = (%d, %d), want (2, 1)", parsed, added)
 	}
-	if pool.Included(caCert) {
-		t.Error("pool.Included(blocked cert) = true, want false")
+	if got := pool.RawCertificates(); !slices.EqualFunc(got, [][]byte{fakeCACert.Raw}, bytes.Equal) {
+		t.Errorf("RawCertificates() has %d certs, want only allowed cert", len(got))
 	}
-	if !pool.Included(fakeCACert) {
-		t.Error("pool.Included(allowed cert) = false, want true")
+}
+
+func TestPEMCertPoolNegativeSerial(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey(): %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(0x11223344556677),
+		Subject:               pkix.Name{CommonName: "Negative Serial Root"},
+		NotBefore:             time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate(): %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKIXPublicKey(): %v", err)
+	}
+	// Flip the high bit of the DER-encoded serial number to make it negative
+	// (e.g. EC-ACC). Trust anchor self-signatures are not verified.
+	posSerial := []byte{0x02, 0x07, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}
+	negSerial := []byte{0x02, 0x07, 0x81, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}
+	if bytes.Count(der, posSerial) != 1 {
+		t.Fatalf("expected serial bytes once in DER")
+	}
+	der = bytes.Replace(der, posSerial, negSerial, 1)
+	if _, err := x509.ParseCertificate(der); err == nil {
+		t.Fatal("expected crypto/x509.ParseCertificate to reject negative serial number")
+	}
+
+	pool := x509util.NewPEMCertPool()
+	if parsed, added := pool.AddDERs([][]byte{der}); parsed != 1 || added != 1 {
+		t.Fatalf("AddDERs() = (%d, %d), want (1, 1)", parsed, added)
+	}
+
+	blockedPool := x509util.NewPEMCertPool(sha256.Sum256(spkiDER))
+	if parsed, added := blockedPool.AddDERs([][]byte{der}); parsed != 1 || added != 0 {
+		t.Fatalf("blocked AddDERs() = (%d, %d), want (1, 0)", parsed, added)
+	}
+}
+
+func TestPEMCertPoolConcurrent(t *testing.T) {
+	certs := [][]byte{parsePEM(t, pemCACert).Raw, parsePEM(t, pemFakeCACert).Raw}
+	pool := x509util.NewPEMCertPool()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				v := &chain.Verifier{Roots: pool.Roots()}
+				_, _ = v.Verify([][]byte{certs[0]}, false)
+				for _, raw := range pool.RawCertificates() {
+					_ = len(raw)
+				}
+			}
+		})
+	}
+	for _, der := range certs {
+		pool.AddDERs([][]byte{der})
+	}
+	wg.Wait()
+	if got := len(pool.RawCertificates()); got != 2 {
+		t.Errorf("len(RawCertificates()) = %d, want 2", got)
 	}
 }
