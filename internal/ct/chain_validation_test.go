@@ -19,6 +19,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"encoding/pem"
 	"strings"
 	"testing"
@@ -199,11 +200,12 @@ func TestValidate(t *testing.T) {
 	}
 
 	var tests = []struct {
-		desc        string
-		chain       [][]byte
-		wantErr     bool
-		wantPathLen int
-		modifyCV    func(v *chainValidator)
+		desc          string
+		chain         [][]byte
+		wantErr       bool
+		wantErrSubstr string
+		wantPathLen   int
+		modifyCV      func(v *chainValidator)
 	}{
 		{
 			desc:    "missing-intermediate-cert",
@@ -295,9 +297,10 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:    "reject-blocked-intermediate-spki",
-			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr: true,
+			desc:          "reject-blocked-intermediate-spki",
+			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr:       true,
+			wantErrSubstr: spkiHex(t, testdata.FakeIntermediateCertPEM),
 			modifyCV: func(v *chainValidator) {
 				interm := pemToCert(t, testdata.FakeIntermediateCertPEM)
 				spkiFP := sha256.Sum256(interm.RawSubjectPublicKeyInfo)
@@ -305,9 +308,10 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:    "reject-blocked-root-spki",
-			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr: true,
+			desc:          "reject-blocked-root-spki",
+			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr:       true,
+			wantErrSubstr: spkiHex(t, testdata.FakeCACertPEM),
 			modifyCV: func(v *chainValidator) {
 				root := pemToCert(t, testdata.FakeCACertPEM)
 				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
@@ -315,9 +319,10 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:    "reject-blocked-root-spki-inc-root",
-			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM, testdata.FakeCACertPEM}),
-			wantErr: true,
+			desc:          "reject-blocked-root-spki-inc-root",
+			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM, testdata.FakeCACertPEM}),
+			wantErr:       true,
+			wantErrSubstr: spkiHex(t, testdata.FakeCACertPEM),
 			modifyCV: func(v *chainValidator) {
 				root := pemToCert(t, testdata.FakeCACertPEM)
 				spkiFP := sha256.Sum256(root.RawSubjectPublicKeyInfo)
@@ -325,9 +330,10 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			desc:    "reject-blocked-leaf-spki",
-			chain:   pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
-			wantErr: true,
+			desc:          "reject-blocked-leaf-spki",
+			chain:         pemsToDERChain(t, []string{testdata.LeafSignedByFakeIntermediateCertPEM, testdata.FakeIntermediateCertPEM}),
+			wantErr:       true,
+			wantErrSubstr: spkiHex(t, testdata.LeafSignedByFakeIntermediateCertPEM),
 			modifyCV: func(v *chainValidator) {
 				leaf := pemToCert(t, testdata.LeafSignedByFakeIntermediateCertPEM)
 				spkiFP := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
@@ -349,6 +355,8 @@ func TestValidate(t *testing.T) {
 			if err != nil {
 				if !test.wantErr {
 					t.Errorf("chainValidator.validate()=%v,%v; want _,nil", gotPath, err)
+				} else if test.wantErrSubstr != "" && !strings.Contains(err.Error(), test.wantErrSubstr) {
+					t.Errorf("chainValidator.validate() error = %q; want substring %q", err, test.wantErrSubstr)
 				}
 				return
 			}
@@ -689,4 +697,10 @@ func TestPreIssuedCert(t *testing.T) {
 			}
 		})
 	}
+}
+
+func spkiHex(t *testing.T, certPEM string) string {
+	t.Helper()
+	fp := sha256.Sum256(pemToCert(t, certPEM).RawSubjectPublicKeyInfo)
+	return hex.EncodeToString(fp[:])
 }
