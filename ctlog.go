@@ -102,8 +102,10 @@ var defaultBlockedSPKIs = []string{
 	"92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
 }
 
-// parseFingerprints decodes hex-encoded SHA-256 fingerprints.
+// parseFingerprints decodes and deduplicates hex-encoded SHA-256 fingerprints,
+// preserving order.
 func parseFingerprints(fps []string) ([][sha256.Size]byte, error) {
+	seen := make(map[[sha256.Size]byte]struct{}, len(fps))
 	out := make([][sha256.Size]byte, 0, len(fps))
 	for _, f := range fps {
 		b, err := hex.DecodeString(f)
@@ -113,7 +115,12 @@ func parseFingerprints(fps []string) ([][sha256.Size]byte, error) {
 		if len(b) != sha256.Size {
 			return nil, fmt.Errorf("invalid fingerprint length %q: expected %d bytes, got %d", f, sha256.Size, len(b))
 		}
-		out = append(out, [sha256.Size]byte(b))
+		fp := [sha256.Size]byte(b)
+		if _, ok := seen[fp]; ok {
+			continue
+		}
+		seen[fp] = struct{}{}
+		out = append(out, fp)
 	}
 	return out, nil
 }
