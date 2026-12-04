@@ -47,7 +47,7 @@ resource "google_cloud_run_v2_service" "default" {
         "--spanner_db_path=${local.spanner_log_db_path}",
         "--spanner_antispam_db_path=${local.spanner_antispam_db_path}",
         "--roots_pem_file=/bin/test_root_ca_cert.pem",
-        formatlist("--blocked_spkis=%s", var.blocked_spkis),
+        formatlist("--blocked_spki=%s", var.blocked_spkis),
         "--origin=${var.origin}",
         "--path_prefix=${var.origin}",
         "--signer_public_key_secret_name=${var.signer_public_key_secret_name}",

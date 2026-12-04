@@ -50,14 +50,32 @@ once at startup, and remain trusted thereafter. This backup mechanism ensures
 that the log can start with all its roots, even if the remote endpoint is down.
 
 To reject submissions chaining to a specific root (or any intermediate or leaf),
-add its SubjectPublicKeyInfo SHA-256 hash to `blocked_spkis`. Note that blocked
+add its SubjectPublicKeyInfo SHA-256 hash to `blocked_spki`. Note that blocked
 roots remain listed by `get-roots`, but submissions chaining to them are rejected.
 
 ##### Other filtering
 
-- `blocked_spkis`: Hex-encoded SHA-256 hash of a SubjectPublicKeyInfo to reject
-anywhere in a chain (leaf, intermediate, or trust anchor). May be specified
-multiple times.
+- `blocked_spki`: Hex-encoded SHA-256 hash of a SubjectPublicKeyInfo (SPKI) to
+reject anywhere in a chain (leaf, intermediate, or trust anchor). May be
+specified multiple times.
+
+  > [!IMPORTANT]
+  > Unlike the old `roots_reject_fingerprints` and
+  > `intermediates_reject_fingerprints` flags (which accepted either a
+  > certificate DER SHA-256 or an SPKI SHA-256), `blocked_spki` **only** matches
+  > SPKI SHA-256 hashes. Because both are 64-character hex SHA-256 digests,
+  > TesseraCT cannot detect if a certificate DER hash is supplied by mistake —
+  > it will simply fail to match.
+  >
+  > Blocking by SPKI intentionally blocks **every** certificate that uses the
+  > same public key (including cross-signed or re-issued certificates with
+  > different DER encodings, at any position in the chain), which may block more
+  > chains than blocking by a single certificate DER hash did.
+  >
+  > To compute the SPKI SHA-256 hash from a PEM certificate:
+  > ```bash
+  > openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+  > ```
 - `reject_expired`: If true, TesseraCT rejects expired certificates.
 - `reject_unexpired`: If true, TesseraCT rejects certificates that are either
 currently valid or not yet valid.
