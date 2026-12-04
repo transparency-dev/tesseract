@@ -60,11 +60,6 @@ func init() {
 	flag.Var(&blockedSPKIs, "blocked_spki", "Hex-encoded SHA-256 hash of a SubjectPublicKeyInfo to reject anywhere in a chain. May be specified multiple times.")
 	flag.Float64Var(&dedupRL, "rate_limit_dedup", 100, "Rate limit for resolving duplicate submissions, in requests per second - i.e. duplicate requests for already integrated entries, which need to be fetched from the log storage by TesseraCT to extract their timestamp. When 0, all duplicate submissions are rejected. When negative, no rate limit is applied.")
 	flag.Var(&rootsRemoteFetchURLs, "roots_remote_fetch_url", "URL to fetch additional trusted roots from. May be specified multiple times.")
-
-	// Deprecated flags.
-	// TODO: delete before Beta.
-	flag.String("reject_extension", "", "DEPRECATED: no longer supported and has no effect; will be removed before Beta.")
-	flag.Bool("accept_sha1_signing_algorithms", true, "DEPRECATED: SHA-1 signing algorithms are now always accepted; setting this flag to false fails startup. Will be removed before Beta.")
 }
 
 // Global flags that affect all log instances.
@@ -153,19 +148,6 @@ func main() {
 
 	initLogging(ctx)
 	defer flushLogs()
-
-	// TODO: delete before Beta.
-	flag.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "reject_extension":
-			slog.ErrorContext(ctx, "Flag is deprecated and has no effect; please remove it from your configuration", slog.String("flag", f.Name))
-		case "accept_sha1_signing_algorithms":
-			if f.Value.String() == "false" {
-				fatal(ctx, "Flag --accept_sha1_signing_algorithms=false is no longer supported; SHA-1 signing algorithms are now always accepted", slog.String("flag", f.Name))
-			}
-			slog.ErrorContext(ctx, "Flag is deprecated and has no effect; SHA-1 signing algorithms are now always accepted", slog.String("flag", f.Name))
-		}
-	})
 
 	shutdownOTel := initOTel(ctx, *traceFraction, *origin, *otelProjectID, *dropMetrics)
 	defer shutdownOTel(ctx)

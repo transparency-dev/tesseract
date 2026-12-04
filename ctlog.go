@@ -145,11 +145,6 @@ func newChainValidator(ctx context.Context, cfg ChainValidationConfig) (ct.Chain
 		return nil, fmt.Errorf("'Not After' limit %q before start %q", cfg.NotAfterLimit.Format(time.RFC3339), cfg.NotAfterStart.Format(time.RFC3339))
 	}
 
-	// TODO: delete before Beta.
-	if cfg.ExtKeyUsages == "Any" {
-		slog.ErrorContext(ctx, "ExtKeyUsages value is deprecated; leave it empty to accept all chains", slog.String("value", cfg.ExtKeyUsages))
-		cfg.ExtKeyUsages = ""
-	}
 	extKeyUsage, err := ct.ParseExtKeyUsage(cfg.ExtKeyUsages)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse ExtKeyUsages: %v", err)

@@ -170,7 +170,8 @@ func TestNewCertValidationOpts(t *testing.T) {
 			},
 		},
 		{
-			desc: "ok-ext-key-usages-any-deprecated",
+			desc:    "unsupported-ext-key-usage-any",
+			wantErr: "unknown extended key usage",
 			cvCfg: ChainValidationConfig{
 				RootsPEMFile: "./internal/testdata/fake-ca.cert",
 				ExtKeyUsages: "Any",
