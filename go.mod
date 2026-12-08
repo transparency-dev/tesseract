@@ -32,7 +32,7 @@ require (
 	github.com/rivo/tview v0.42.0
 	github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7
 	github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d
-	github.com/transparency-dev/tessera v1.0.3-0.20261109172542-7b61b8aa16d2
+	github.com/transparency-dev/tessera v1.0.3-0.20261208155101-2dcea566afef
 	go.opentelemetry.io/contrib/detectors/gcp v1.47.0
 	go.opentelemetry.io/contrib/exporters/autoexport v0.72.0
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0

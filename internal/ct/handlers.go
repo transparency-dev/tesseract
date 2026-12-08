@@ -479,15 +479,16 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 		return http.StatusInternalServerError, nil, fmt.Errorf("failed to store issuer chain: %s", err)
 	}
 
-	logger.DebugExtraContext(ctx, "storage.Add", slog.String("origin", log.origin), slog.String("method", method))
-	future, err := log.storage.Add(ctx, entry)
-	// helper function to return a 429
-	tooManyRequests := func(reason string) (int, []attribute.KeyValue, error) {
-		w.Header().Add("Retry-After", strconv.Itoa(rand.IntN(5)+1)) // random retry within [1,6) seconds
-		return http.StatusTooManyRequests, []attribute.KeyValue{tooManyRequestsReasonKey.String(reason)}, errors.New(http.StatusText(http.StatusTooManyRequests))
-	}
-	if err != nil {
+	// handleAddError maps Tessera storage and future errors to HTTP responses.
+	handleAddError := func(err error, msg string) (int, []attribute.KeyValue, error) {
+		// helper function to return a 429
+		tooManyRequests := func(reason string) (int, []attribute.KeyValue, error) {
+			w.Header().Add("Retry-After", strconv.Itoa(rand.IntN(5)+1)) // random retry within [1,6) seconds
+			return http.StatusTooManyRequests, []attribute.KeyValue{tooManyRequestsReasonKey.String(reason)}, errors.New(http.StatusText(http.StatusTooManyRequests))
+		}
 		switch {
+		case errors.Is(err, tessera.ErrEntryTooLarge):
+			return http.StatusRequestEntityTooLarge, nil, fmt.Errorf("%s: %w", log.origin, err)
 		// Record the fact there was pushback, if any.
 		case errors.Is(err, tessera.ErrPushbackAntispam):
 			return tooManyRequests("tessera_pushback_antispam")
@@ -496,13 +497,19 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 		case errors.Is(err, tessera.ErrPushback):
 			return tooManyRequests("tessera_pushback_other")
 		}
-		// If it's not a pushback, just flag that it's an errored request to avoid high cardinality of attribute values.
-		return http.StatusInternalServerError, nil, fmt.Errorf("couldn't store the leaf: %v", err)
+		// If it's not a known error, just flag that it's an errored request to avoid high cardinality of attribute values.
+		return http.StatusInternalServerError, nil, fmt.Errorf("%s: %w", msg, err)
+	}
+
+	logger.DebugExtraContext(ctx, "storage.Add", slog.String("origin", log.origin), slog.String("method", method))
+	future, err := log.storage.Add(ctx, entry)
+	if err != nil {
+		return handleAddError(err, "couldn't store the leaf")
 	}
 
 	index, err := future()
 	if err != nil {
-		return http.StatusInternalServerError, nil, fmt.Errorf("couldn't resolve tessera future: %v", err)
+		return handleAddError(err, "couldn't resolve tessera future")
 	}
 
 	var sctInput rfc6962.CertificateTimestamp
