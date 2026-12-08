@@ -281,8 +281,8 @@ github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7 h1:056V
 github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7/go.mod h1:7Kp0eHvAqS+HmFA3oOIrdZbiWc2fW9AztZ9J3y6nPYs=
 github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d h1:64m3DIo8q80G4nP3l40w81g5BnYKP5wxUe/ENAsT6NE=
 github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d/go.mod h1:E+iHk6bS+tIgIJGD4TMeAjSjhQ9wPfL/ST4pXyITjdU=
-github.com/transparency-dev/tessera v1.0.3-0.20261109172542-7b61b8aa16d2 h1:0/tXqAxexGFKJLSBuiFJgGvMIRgNGaCwi5VbJPztqrc=
-github.com/transparency-dev/tessera v1.0.3-0.20261109172542-7b61b8aa16d2/go.mod h1:oZ7Ns7ZiBkgrtWP8DZc0FnrrSO0GfePBpH8vAm/bHpY=
+github.com/transparency-dev/tessera v1.0.3-0.20261208155101-2dcea566afef h1:M1imdRxVEjEEE6nrHWzAZi0E9xqff3bwYT8js8tog6M=
+github.com/transparency-dev/tessera v1.0.3-0.20261208155101-2dcea566afef/go.mod h1:oAfbSbqfnNkccR4hKu46BsZH/yykLMxi4lHsplup3LU=
 github.com/transparency-dev/witness v0.0.0-20261106144408-e6069588e865 h1:vnEskQc4l6bUiHGEpBNJjkjAIfLDTt3ngSan1Ky/Uz0=
 github.com/transparency-dev/witness v0.0.0-20261106144408-e6069588e865/go.mod h1:iqK+/Y112WltEI5+F9hZth7tMyWn+xj8MQRbQgeosfs=
 github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e h1:JVG44RsyaB9T2KIHavMF/ppJZNG9ZpyihvCd0w101no=
