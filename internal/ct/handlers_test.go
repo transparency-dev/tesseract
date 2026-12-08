@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -769,6 +770,158 @@ func TestAddPreChain(t *testing.T) {
 
 				// TODO(phbnf): check inclusion proof
 				// TODO(phboneff): add a test with a backend write failure
+			}
+		})
+	}
+}
+
+type fakeStorage struct {
+	addErr    error
+	futureErr error
+}
+
+func (f *fakeStorage) Add(_ context.Context, _ *ctonly.Entry) (tessera.IndexFuture, error) {
+	if f.addErr != nil {
+		return nil, f.addErr
+	}
+	return func() (tessera.Index, error) {
+		return tessera.Index{}, f.futureErr
+	}, nil
+}
+
+func (f *fakeStorage) DedupFuture(_ context.Context, _ tessera.IndexFuture) (rfc6962.CertificateTimestamp, error) {
+	return rfc6962.CertificateTimestamp{}, nil
+}
+
+func (f *fakeStorage) AddIssuerChain(_ context.Context, _ [][]byte) error {
+	return nil
+}
+
+func (f *fakeStorage) Shutdown(_ context.Context) error {
+	return nil
+}
+
+func TestAddChainStorageErrors(t *testing.T) {
+	sctSigner, err := setupSCTSigner(fakeSignature)
+	if err != nil {
+		t.Fatalf("Failed to create test signer: %v", err)
+	}
+	roots := x509util.NewPEMCertPool()
+	if err := roots.AppendCertsFromPEMFile(testRootPath); err != nil {
+		t.Fatalf("Failed to read trusted roots: %v", err)
+	}
+	cv := chainValidator{
+		trustedRoots: roots,
+	}
+
+	endpoints := []struct {
+		name  string
+		path  string
+		chain []string
+	}{
+		{
+			name:  "add-chain",
+			path:  rfc6962.AddChainPath,
+			chain: []string{testdata.CertFromIntermediate, testdata.IntermediateFromRoot, testdata.CACertPEM},
+		},
+		{
+			name:  "add-pre-chain",
+			path:  rfc6962.AddPreChainPath,
+			chain: []string{testdata.PrecertPEMValid, testdata.CACertPEM},
+		},
+	}
+
+	for _, test := range []struct {
+		desc           string
+		addErr         error
+		futureErr      error
+		wantStatus     int
+		wantRetryAfter bool
+	}{
+		{
+			desc:       "add returns ErrEntryTooLarge",
+			addErr:     tessera.ErrEntryTooLarge,
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			desc:       "add returns wrapped ErrEntryTooLarge",
+			addErr:     fmt.Errorf("error waiting for integration: %w", fmt.Errorf("%w: entry data (300000 > 262144)", tessera.ErrEntryTooLarge)),
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			desc:       "future returns ErrEntryTooLarge",
+			futureErr:  tessera.ErrEntryTooLarge,
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			desc:       "future returns wrapped ErrEntryTooLarge",
+			futureErr:  fmt.Errorf("%w: too many chain fingerprints (65 > 64)", tessera.ErrEntryTooLarge),
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			desc:           "add returns ErrPushbackAntispam",
+			addErr:         fmt.Errorf("wrapped: %w", tessera.ErrPushbackAntispam),
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: true,
+		},
+		{
+			desc:           "add returns ErrPushbackIntegration",
+			addErr:         fmt.Errorf("wrapped: %w", tessera.ErrPushbackIntegration),
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: true,
+		},
+		{
+			desc:           "add returns ErrPushback",
+			addErr:         fmt.Errorf("wrapped: %w", tessera.ErrPushback),
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: true,
+		},
+		{
+			desc:           "future returns ErrPushback",
+			futureErr:      fmt.Errorf("wrapped: %w", tessera.ErrPushback),
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: true,
+		},
+		{
+			desc:       "add returns unexpected error",
+			addErr:     errors.New("boom"),
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			desc:       "future returns unexpected error",
+			futureErr:  errors.New("boom"),
+			wantStatus: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(test.desc, func(t *testing.T) {
+			l := &log{
+				origin:         origin,
+				signSCT:        sctSigner.Sign,
+				chainValidator: cv,
+				storage: &fakeStorage{
+					addErr:    test.addErr,
+					futureErr: test.futureErr,
+				},
+			}
+			for _, ep := range endpoints {
+				t.Run(ep.name, func(t *testing.T) {
+					server := setupTestServer(t, l, path.Join(prefix, ep.path), hOpts())
+					defer server.Close()
+
+					pool := loadCertsIntoPoolOrDie(t, ep.chain)
+					resp, err := server.Client().Post(server.URL+ep.path, "application/json", createJSONChain(t, pool))
+					if err != nil {
+						t.Fatalf("http.Post(%s): %v", ep.path, err)
+					}
+					defer func() { _ = resp.Body.Close() }()
+
+					if got, want := resp.StatusCode, test.wantStatus; got != want {
+						t.Errorf("http.Post(%s) status = %d, want %d", ep.path, got, want)
+					}
+					if gotRetryAfter := resp.Header.Get("Retry-After") != ""; gotRetryAfter != test.wantRetryAfter {
+						t.Errorf("http.Post(%s) has Retry-After = %t, want %t", ep.path, gotRetryAfter, test.wantRetryAfter)
+					}
+				})
 			}
 		})
 	}
