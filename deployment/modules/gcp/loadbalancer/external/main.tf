@@ -20,6 +20,9 @@ locals {
   cloudrun_logs = {
     for name, v in var.logs : name => v if contains(["dual", "cloudrun"], v.backend_type)
   }
+  cdn_logs = {
+    for name, v in var.logs : name => v if v.enable_cdn
+  }
 }
 
 module "gce-lb-http" {
@@ -145,6 +148,25 @@ resource "google_cloud_run_v2_service_iam_member" "cloudrun_public_invoker" {
   }
 }
 
+resource "google_compute_backend_bucket" "log_buckets" {
+  for_each = local.cdn_logs
+
+  name        = "${each.key}-bucket-backend"
+  project     = var.project_id
+  description = "Backend bucket for ${each.key} monitoring endpoints"
+  bucket_name = coalesce(each.value.bucket_name, "${each.key}.${each.value.submission_host_suffix}")
+  enable_cdn  = true
+
+  cdn_policy {
+    cache_mode         = "USE_ORIGIN_HEADERS"
+    request_coalescing = true
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 resource "google_compute_url_map" "url_map" {
   name        = "tesseract-url-map"
   description = "URL map of static-ct-staging logs"
@@ -193,6 +215,18 @@ resource "google_compute_url_map" "url_map" {
           ? google_compute_backend_service.cloudrun_backends[log.key].self_link
           : module.gce-lb-http.backend_services["${log.key}-backend"].self_link
         )
+      }
+
+      dynamic "path_rule" {
+        for_each = log.value.enable_cdn ? [1] : []
+        content {
+          paths = [
+            "/checkpoint",
+            "/tile/*",
+            "/issuer/*",
+          ]
+          service = google_compute_backend_bucket.log_buckets[log.key].self_link
+        }
       }
     }
   }
