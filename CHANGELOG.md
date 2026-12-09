@@ -4,10 +4,10 @@
 
 ## v0.3.0
 
-### Call for action
+### OPERATOR ACTION REQUIRED
 
 > [!WARNING]
-> Upgrading from `v0.2.0` (or `v0.1.2`) requires updating removed/renamed CLI flags, Terraform variables, and GCP monitoring dashboards/alerts. Review every item below before rolling out `v0.3.0`.
+> Upgrading from `v0.2.0` (or `v0.1.2`) **requires** updating removed/renamed CLI flags, Terraform variables, and GCP monitoring dashboards/alerts — otherwise, the TesseraCT binary may exit on startup with an error until the argument list is corrected. Review every item below before rolling out `v0.3.0`.
 
 #### CLI flags & Terraform
 
