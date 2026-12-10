@@ -32,7 +32,7 @@ require (
 	github.com/rivo/tview v0.42.0
 	github.com/transparency-dev/formats v0.1.2-0.20261013130728-340a9e55b2b7
 	github.com/transparency-dev/merkle v0.0.3-0.20261202192759-29b90f24a06d
-	github.com/transparency-dev/tessera v1.0.3-0.20261208155101-2dcea566afef
+	github.com/transparency-dev/tessera v1.0.3-0.20261210175853-722a65d032be
 	go.opentelemetry.io/contrib/detectors/gcp v1.48.0
 	go.opentelemetry.io/contrib/exporters/autoexport v0.73.0
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0
@@ -130,7 +130,7 @@ require (
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/ryszard/goskiplist v0.0.0-20150312221310-2dfbae5fcf46 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.8.1 // indirect
-	github.com/transparency-dev/witness v0.0.0-20261106144408-e6069588e865 // indirect
+	github.com/transparency-dev/witness v0.0.0-20261210140624-beb422d5c80e // indirect
 	github.com/xo/terminfo v0.0.0-20220910002029-abceb7e1c41e // indirect
 	go.opencensus.io v0.24.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
