@@ -232,10 +232,10 @@ func (a appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	statusCode, hattrs, err = a.serveHTTP(logCtx, w, r)
 	done = true
 	if err != nil {
-		if statusCode == http.StatusInternalServerError {
-			slog.ErrorContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+		if statusCode >= http.StatusInternalServerError {
+			slog.ErrorContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode), slog.Any("error", err))
 		} else {
-			slog.WarnContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+			slog.DebugContext(logCtx, "client error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode), slog.Any("error", err))
 		}
 		span.RecordError(err)
 
