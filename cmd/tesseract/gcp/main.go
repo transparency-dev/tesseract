@@ -476,7 +476,7 @@ func initLogging(ctx context.Context) {
 	}
 
 	if len(loggingHandlers) > 0 {
-		l := slog.New(logger.NewEnricher(logger.NewMultiHandler(loggingHandlers...), *otelProjectID))
+		l := slog.New(logger.NewEnricher(slog.NewMultiHandler(loggingHandlers...), *otelProjectID))
 		if len(staticAttrs) > 0 {
 			l = l.With(staticAttrs...)
 		}
