@@ -187,8 +187,8 @@ func receivedAtOrigin(r *http.Request, origin string) error {
 	return fmt.Errorf("received request at %q, which does not start with %q", ep, origin)
 }
 
-// ServeHTTP for an AppHandler invokes the underlying handler function but
-// does additional common error and stats processing.
+// ServeHTTP for an AppHandler invokes the underlying handler function, and
+// records the outcome of the request in the request log, metrics and span.
 func (a appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logCtx := a.opts.RequestLog.start(r.Context())
 	logCtx, span := tracer.Start(logCtx, fmt.Sprintf("tesseract.ServeHTTP.%s", a.name))
@@ -201,72 +201,104 @@ func (a appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqCounter.Add(logCtx, 1, metric.WithAttributes(attrs...))
 	startTime := time.Now()
 	a.opts.RequestLog.origin(logCtx, a.log.origin)
+
+	var (
+		statusCode int
+		hattrs     []attribute.KeyValue
+		done       bool
+	)
+
 	defer func() {
-		latency := time.Since(startTime).Seconds()
-		reqDuration.Record(r.Context(), latency, metric.WithAttributes(attrs...))
+		if !done {
+			// serveHTTP panicked: net/http aborts the connection.
+			statusCode = http.StatusInternalServerError
+		}
+
+		attrs = append(attrs, hattrs...)
+		attrs = append(attrs, codeKey.Int(statusCode))
+		a.opts.RequestLog.status(logCtx, statusCode)
+		logger.DebugExtraContext(logCtx, "handler response", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode))
+		rspCounter.Add(logCtx, 1, metric.WithAttributes(attrs...))
+		reqDuration.Record(r.Context(), time.Since(startTime).Seconds(), metric.WithAttributes(attrs...))
+
+		span.SetAttributes(codeKey.Int(statusCode))
+		if statusCode >= 500 {
+			// As per OpenTelemetry semantic conventions, only 5xx are errors on server spans.
+			span.SetStatus(codes.Error, http.StatusText(statusCode))
+		}
 	}()
 
+	var err error
+	statusCode, hattrs, err = a.serveHTTP(logCtx, w, r)
+	done = true
+	if err != nil {
+		if statusCode == http.StatusInternalServerError {
+			slog.ErrorContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+		} else {
+			slog.WarnContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+		}
+		span.RecordError(err)
+
+		errorBody := http.StatusText(statusCode)
+		if statusCode == ClientClosedRequestStatus {
+			errorBody = ClientClosedRequestStatusText
+		}
+		if !a.opts.MaskInternalErrors || statusCode != http.StatusInternalServerError {
+			errorBody += fmt.Sprintf("\n%v", err)
+		}
+		http.Error(w, errorBody, statusCode)
+	}
+}
+
+// serveHTTP handles the request, like handlers do: on success, it writes the
+// response and returns http.StatusOK. Otherwise, it returns the status code and
+// the error to send to the client. It also returns handler specific metric
+// attributes.
+func (a appHandler) serveHTTP(ctx context.Context, w http.ResponseWriter, r *http.Request) (int, []attribute.KeyValue, error) {
 	// Verify that the request was received at an URL starting with the origin, as per https://c2sp.org/static-ct-api.
 	// Don't block requests that don't satisfy this to allow for custom proxy configuration, or custom request routing.
 	if err := receivedAtOrigin(r, a.log.origin); err != nil {
-		slog.WarnContext(logCtx, "the request was received on a URL which is not prefixed with the configured origin", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+		slog.WarnContext(ctx, "the request was received on a URL which is not prefixed with the configured origin", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
 	}
 
-	logger.DebugExtraContext(logCtx, "request received", slog.String("origin", a.log.origin), slog.String("method", r.Method), slog.String("url", r.URL.String()), slog.String("name", a.name))
+	logger.DebugExtraContext(ctx, "request received", slog.String("origin", a.log.origin), slog.String("method", r.Method), slog.String("url", r.URL.String()), slog.String("name", a.name))
 	// TODO(phboneff): add a.Method directly on the handler path and remove this test.
 	if r.Method != a.method {
-		slog.WarnContext(logCtx, "wrong HTTP method", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.String("method", r.Method))
-		a.opts.sendHTTPError(w, http.StatusMethodNotAllowed, fmt.Errorf("method not allowed: %s", r.Method))
-		a.opts.RequestLog.status(logCtx, http.StatusMethodNotAllowed)
-		return
+		return http.StatusMethodNotAllowed, nil, fmt.Errorf("method not allowed: %s", r.Method)
 	}
 
 	// For GET requests all params come as form encoded so we might as well parse them now.
 	// POSTs will decode the raw request body as JSON later.
 	if r.Method == http.MethodGet {
 		if err := r.ParseForm(); err != nil {
-			a.opts.sendHTTPError(w, http.StatusBadRequest, fmt.Errorf("failed to parse form data: %s", err))
-			a.opts.RequestLog.status(logCtx, http.StatusBadRequest)
-			return
+			return http.StatusBadRequest, nil, fmt.Errorf("failed to parse form data: %s", err)
 		}
 	}
 
 	// impose a deadline on this onward request.
 	// TODO(phbnf): fine tune together with deduplication
-	ctx, cancel := context.WithTimeout(logCtx, a.opts.Deadline)
+	ctx, cancel := context.WithTimeout(ctx, a.opts.Deadline)
 	defer cancel()
 
 	statusCode, hattrs, err := a.handler(ctx, a.opts, a.log, w, r)
-	attrs = append(attrs, hattrs...)
-	attrs = append(attrs, codeKey.Int(statusCode))
-	a.opts.RequestLog.status(ctx, statusCode)
-	logger.DebugExtraContext(ctx, "handler response", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode))
-	rspCounter.Add(logCtx, 1, metric.WithAttributes(attrs...))
-	if err != nil {
-		if errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled) {
-			statusCode = ClientClosedRequestStatus
-			err = fmt.Errorf("client closed the connection: %v", err)
-		}
-		if statusCode == http.StatusInternalServerError {
-			slog.ErrorContext(ctx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
-		} else {
-			slog.WarnContext(ctx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
-		}
-		a.opts.sendHTTPError(w, statusCode, err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		return
+	switch {
+	// Report requests that failed because the client closed the connection as
+	// such. net/http cancels r.Context() when the client closes the connection,
+	// and this propagates down to ctx. Check that:
+	//   - err is due to a cancellation. If ctx's deadline was exceeded instead,
+	//     err is context.DeadlineExceeded (and r.Context().Err() stays nil), a
+	//     server side failure.
+	//   - the cancellation comes from r.Context(), not from another context,
+	//     e.g. one cancelled when the server shuts down.
+	case errors.Is(err, context.Canceled) && errors.Is(r.Context().Err(), context.Canceled):
+		return ClientClosedRequestStatus, hattrs, fmt.Errorf("client closed the connection: %w", err)
+	case err != nil:
+		return statusCode, hattrs, err
+	case statusCode != http.StatusOK:
+		// For consistency, handlers must return an error with non-200 status codes.
+		return http.StatusInternalServerError, hattrs, fmt.Errorf("http handler misbehaved, st: %d", statusCode)
 	}
-
-	// Additional check, for consistency the handler must return an error for non-200 st
-	if statusCode != http.StatusOK {
-		slog.WarnContext(ctx, "handler non 200 without error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode), slog.Any("error", err))
-		a.opts.sendHTTPError(w, http.StatusInternalServerError, fmt.Errorf("http handler misbehaved, st: %d", statusCode))
-		if statusCode >= 500 {
-			span.SetStatus(codes.Error, "handler non-200 without error")
-		}
-		return
-	}
+	return http.StatusOK, hattrs, nil
 }
 
 // RateLimits knows how to apply configurable rate limits to submissions.
@@ -356,20 +388,6 @@ func NewPathHandlers(ctx context.Context, opts *HandlerOptions, log *log) pathHa
 	}
 
 	return ph
-}
-
-// sendHTTPError generates a custom error page to give more information on why something didn't work
-func (opts *HandlerOptions) sendHTTPError(w http.ResponseWriter, statusCode int, err error) {
-	var errorBody string
-	if statusCode == ClientClosedRequestStatus {
-		errorBody = ClientClosedRequestStatusText
-	} else {
-		errorBody = http.StatusText(statusCode)
-	}
-	if !opts.MaskInternalErrors || statusCode != http.StatusInternalServerError {
-		errorBody += fmt.Sprintf("\n%v", err)
-	}
-	http.Error(w, errorBody, statusCode)
 }
 
 // bufferPool holds a pool of bytes.Buffer instances which can be reused across requests to avoid allocs.
@@ -476,7 +494,7 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 	defer x509util.ReturnEntry(entry) // Return entry to the pool once we're done with it.
 
 	if err := log.storage.AddIssuerChain(ctx, verified.Chain[1:]); err != nil {
-		return http.StatusInternalServerError, nil, fmt.Errorf("failed to store issuer chain: %s", err)
+		return http.StatusInternalServerError, nil, fmt.Errorf("failed to store issuer chain: %w", err)
 	}
 
 	// handleAddError maps Tessera storage and future errors to HTTP responses.
@@ -521,7 +539,7 @@ func addChainInternal(ctx context.Context, opts *HandlerOptions, log *log, w htt
 		var err error
 		sctInput, err = log.storage.DedupFuture(ctx, future)
 		if err != nil {
-			return http.StatusInternalServerError, []attribute.KeyValue{duplicateKey.Bool(index.IsDup)}, fmt.Errorf("could not resolve duplicate: %v", err)
+			return http.StatusInternalServerError, []attribute.KeyValue{duplicateKey.Bool(index.IsDup)}, fmt.Errorf("could not resolve duplicate: %w", err)
 		}
 		if err := sctMatchesEntry(sctInput, *entry, index.Index); err != nil {
 			return http.StatusInternalServerError, []attribute.KeyValue{duplicateKey.Bool(index.IsDup)}, fmt.Errorf("deduplicated entry in storage does not match submitted entry: %v", err)

@@ -142,7 +142,7 @@ func (cts *CTStorage) DedupFuture(ctx context.Context, f tessera.IndexFuture) (r
 			if errors.Is(err, os.ErrNotExist) {
 				return rfc6962.CertificateTimestamp{}, fmt.Errorf("leaf bundle at index %d not found: %v", eBIdx, err)
 			}
-			return rfc6962.CertificateTimestamp{}, fmt.Errorf("failed to fetch entry bundle at index %d: %v", eBIdx, err)
+			return rfc6962.CertificateTimestamp{}, fmt.Errorf("failed to fetch entry bundle at index %d: %w", eBIdx, err)
 		}
 		eIdx := idx.Index % layout.EntryBundleWidth
 		sct, err := staticct.ExtractSCTInputFromBundle(eBRaw, eIdx)
@@ -189,7 +189,7 @@ func (cts *CTStorage) AddIssuerChain(ctx context.Context, chain [][]byte) error 
 			kvs = append(kvs, KV{K: key, V: c})
 		}
 		if err := cts.storeIssuers(ctx, kvs); err != nil {
-			return fmt.Errorf("error storing intermediates: %v", err)
+			return fmt.Errorf("error storing intermediates: %w", err)
 		}
 		return nil
 	})
@@ -215,7 +215,7 @@ func cachedStoreIssuers(s IssuerStorage) func(context.Context, []KV) error {
 			req = append(req, kv)
 		}
 		if err := s.AddIfNotExist(ctx, req); err != nil {
-			return fmt.Errorf("issuerStorage.AddIfNotExist(): error storing issuer data in the underlying IssuerStorage: %v", err)
+			return fmt.Errorf("issuerStorage.AddIfNotExist(): error storing issuer data in the underlying IssuerStorage: %w", err)
 		}
 		for _, kv := range req {
 			mu.Lock()
