@@ -1,0 +1,88 @@
+x-tesseract: &tesseract
+  image: tesseract-aws:local
+  build:
+    context: ../../../../
+    dockerfile: cmd/tesseract/aws/Dockerfile
+  environment:
+    AWS_DEFAULT_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: tesseract-s3
+    AWS_SECRET_ACCESS_KEY: tesseract-s3-secret
+    AWS_ENDPOINT_URL_S3: http://seaweedfs:8333
+  command:
+    - "--http_endpoint=:6962"
+    - "--roots_pem_file=/testdata/test_root_ca_cert.pem"
+    - "--origin=ci-static-ct"
+    - "--path_prefix=ci-static-ct"
+    - "--bucket=tesseract-ci"
+    - "--db_host=mysql"
+    - "--db_port=3306"
+    - "--db_user=root"
+    - "--db_password=root"
+    - "--db_name=tesseract"
+    - "--db_max_conns=50"
+    - "--db_max_idle_conns=20"
+    - "--antispam_db_name=antispam"
+    - "--inmemory_antispam_cache_size=256k"
+    - "--enable_publication_awaiter=true"
+    - "--signer_public_key_file=/keys/test-ecdsa-pub.pem"
+    - "--signer_private_key_file=/keys/test-ecdsa-priv.pem"
+    - "--s3_use_path_style=true"
+    - "--checkpoint_interval=1s"
+    - "--slog_level=-4"
+  volumes:
+    - ../../../../internal/hammer/testdata:/testdata:ro
+    - ${KEYS_DIR:-./keys}:/keys:ro
+  depends_on:
+    mysql:
+      condition: service_healthy
+    seaweedfs:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "wget -qO- http://seaweedfs:8333/tesseract-ci/checkpoint >/dev/null && wget -qO- http://127.0.0.1:6962/ci-static-ct/ct/v1/get-roots >/dev/null"]
+    interval: 1s
+    timeout: 2s
+    retries: 30
+
+services:
+  mysql:
+    # Keep in sync with the Aurora engine_version in deployment/modules/aws/storage/main.tf.
+    image: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
+    command:
+      - "--max-connections=2000"
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: tesseract
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot", "--silent"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    command:
+      - mini
+      - -dir=/tmp/seaweedfs
+      - -bucket=tesseract-ci
+      - -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "8333:8333"
+    volumes:
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8333/readyz"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  tesseract-1:
+    <<: *tesseract
+    ports:
+      - "6962:6962"
+
+  tesseract-2:
+    <<: *tesseract
+    ports:
+      - "6963:6962"

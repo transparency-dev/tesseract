@@ -20,7 +20,8 @@ TesseraCT expects the databases configured with the `db_name` and
 
 Setting up S3 and MySQL infrastructure is out of scope for this document, but
 the binary has been tested with both local MinIO and SeaweedFS instances along
-with a local MySQL instance.
+with a local MySQL instance. CI runs this binary against MySQL 8.0 and
+SeaweedFS using [cmd/tesseract/aws/ci/docker-compose.yml](/cmd/tesseract/aws/ci/docker-compose.yml).
 
 Configuring the binary to use these services rather than looking for
 AWS-specific services is mostly achieved through the use of

@@ -1,129 +1,74 @@
 name: AWS Conformance CI
 
-on:
-  push:
-    branches:
-    - main
-
-# This prevents two workflows from running at the same time.
-# This workflow calls terragrunt, which does not allow concurrent runs.
-concurrency:
-  group: aws-conformance-ci
-  cancel-in-progress: false
+on: [push, pull_request]
 
 permissions:
-  id-token: write
   contents: read
-
-env:
-  TOFU_VERSION: "1.10.2"
-  TG_VERSION: "0.83.2"
-  TG_DIR: "deployment/live/aws/conformance/ci/"
-  ECR_REPOSITORY_CONFORMANCE: static-ct-ci/conformance:latest
-  ECR_REPOSITORY_HAMMER: static-ct-ci/hammer:latest
-  AWS_REGION: us-east-1
 
 jobs:
   aws-conformance-ci:
-    if: github.repository == 'transparency-dev/tesseract'
     runs-on: ubuntu-latest
     steps:
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.AWS_IAMROLE_GITHUB_CI }}
-          aws-region: ${{ env.AWS_REGION }}
-
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # Authenticate with ECR to push the conformance and hammer images.
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
-
-      # Build the conformance image and push it to ECR. This will be used later on by Terragrunt.
-      - name: Build, tag, and push Conformance image to Amazon ECR
-        shell: bash
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ env.ECR_REPOSITORY_CONFORMANCE }}
-        run: |
-          docker build -f ./cmd/tesseract/aws/Dockerfile . -t tesseract-aws:latest
-          docker build -f ./cmd/tesseract/aws/ci/Dockerfile . -t "$ECR_REGISTRY/$ECR_REPOSITORY"
-          docker push "$ECR_REGISTRY/$ECR_REPOSITORY"
-          echo "Pushed image to $ECR_REGISTRY/$ECR_REPOSITORY"
-      
-      # Build the CT hammer image and push it to ECR. This will be used later on by Terragrunt.
-      - name: Build, tag, and push CT Hammer image to Amazon ECR
-        shell: bash
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: ${{ env.ECR_REPOSITORY_HAMMER }}
-        run: |
-          docker build -f ./internal/hammer/Dockerfile . -t tesseract-hammer:latest
-          docker build -f ./internal/hammer/ci/Dockerfile . -t "$ECR_REGISTRY/$ECR_REPOSITORY"
-          docker push "$ECR_REGISTRY/$ECR_REPOSITORY"
-          echo "Pushed image to $ECR_REGISTRY/$ECR_REPOSITORY"
-
-      # Destroy any pre-existing deployment/live/aws/conformance/ci env.
-      # This might happen if a previous integration test workflow has failed.
-      - name: Terragrunt destroy pre conformance test
-        uses: gruntwork-io/terragrunt-action@8c1d96b76d445fd2e41475a3f0b63dcd1d9cc077 # v3.4.1
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          tofu_version: ${{ env.TOFU_VERSION }}
-          tg_version: ${{ env.TG_VERSION }}
-          tg_dir: ${{ env.TG_DIR }}
-          tg_command: "destroy"
-        env:
-          ECS_EXECUTION_ROLE: ${{ secrets.AWS_IAMROLE_ECS_EXECUTION }}
-          ECS_CONFORMANCE_TASK_ROLE: ${{ secrets.AWS_IAMROLE_ECS_CONFORMANCE_TASK }}
+          go-version-file: go.mod
 
-      # Apply the deployment/live/aws/conformance/ci terragrunt config.
-      - name: Terragrunt apply
-        uses: gruntwork-io/terragrunt-action@8c1d96b76d445fd2e41475a3f0b63dcd1d9cc077 # v3.4.1
-        with:
-          tofu_version: ${{ env.TOFU_VERSION }}
-          tg_version: ${{ env.TG_VERSION }}
-          tg_dir: ${{ env.TG_DIR }}
-          tg_command: "apply"
-        env:
-          ECS_EXECUTION_ROLE: ${{ secrets.AWS_IAMROLE_ECS_EXECUTION }}
-          ECS_CONFORMANCE_TASK_ROLE: ${{ secrets.AWS_IAMROLE_ECS_CONFORMANCE_TASK }}
-          INPUT_POST_EXEC_1: |
-            echo "ECS_CLUSTER=$(terragrunt output -raw ecs_cluster)" >> "$GITHUB_ENV"
-          INPUT_POST_EXEC_2: |
-            echo "VPC_SUBNETS=$(terragrunt output -json vpc_subnets)" >> "$GITHUB_ENV"
+      - name: Setup test keys
+        shell: bash
+        run: |
+          mkdir -p "${{ runner.temp }}/keys"
+          openssl ecparam -name prime256v1 -genkey -noout -out "${{ runner.temp }}/keys/test-ecdsa-priv.pem"
+          openssl ec -in "${{ runner.temp }}/keys/test-ecdsa-priv.pem" -pubout > "${{ runner.temp }}/keys/test-ecdsa-pub.pem"
+          chmod 644 "${{ runner.temp }}/keys/test-ecdsa-priv.pem" "${{ runner.temp }}/keys/test-ecdsa-pub.pem"
+          CT_LOG_PUBLIC_KEY="$(openssl ec -pubin -inform PEM -in "${{ runner.temp }}/keys/test-ecdsa-pub.pem" -outform der | base64 -w 0)"
+          echo "KEYS_DIR=${{ runner.temp }}/keys" >> "$GITHUB_ENV"
+          echo "CT_LOG_PUBLIC_KEY=${CT_LOG_PUBLIC_KEY}" >> "$GITHUB_ENV"
 
-      # Run CT Hammer using the defined task definition.
-      # This step returns the CT Hammer task's exit code.
+      - name: Start Docker services (MySQL, SeaweedFS, TesseraCT)
+        run: docker compose -f ./cmd/tesseract/aws/ci/docker-compose.yml up --build --detach --wait
+
       - name: Run CT Hammer
-        shell: bash
-        run: |
-          echo "Will launch a hammer ECS task."
-          HAMMER_ARN=$(aws ecs run-task \
-            --cluster="$ECS_CLUSTER" \
-            --task-definition=hammer \
-            --count=1 \
-            --launch-type=FARGATE \
-            --network-configuration='{"awsvpcConfiguration": {"assignPublicIp":"ENABLED","subnets": '$VPC_SUBNETS'}}' \
-            --query 'tasks[0].taskArn')
-          echo "Hammer task running, ARN: $HAMMER_ARN."
-          echo "Waiting for task to stop..."
-          aws ecs wait tasks-stopped --cluster="$ECS_CLUSTER" --tasks=[$HAMMER_ARN]
-          echo "The task has stopped. Fetching exit code and returning this action with it."
-          exit $(aws ecs describe-tasks --cluster="$ECS_CLUSTER" --tasks=[$HAMMER_ARN] --query 'tasks[0].containers[0].exitCode')
+        run: >-
+          go run ./internal/hammer
+          --origin=ci-static-ct
+          --log_public_key="${CT_LOG_PUBLIC_KEY}"
+          --log_url="http://localhost:8333/tesseract-ci/"
+          --write_log_url="http://localhost:6962/ci-static-ct"
+          --write_log_url="http://localhost:6963/ci-static-ct"
+          --cert_sign_private_key_path=./internal/hammer/testdata/test_leaf_cert_signing_private_key.pem
+          --intermediate_ca_cert_path=./internal/hammer/testdata/test_intermediate_ca_cert.pem
+          --intermediate_ca_key_path=./internal/hammer/testdata/test_intermediate_ca_private_key.pem
+          --max_read_ops=10
+          --num_readers_random=2
+          --num_readers_full=2
+          --num_writers=128
+          --max_write_ops=256
+          --num_mmd_verifiers=64
+          --mmd_duration=60s
+          --leaf_write_goal=4000
+          --dup_chance=0.1
+          --max_runtime=5m
+          --show_ui=false
 
-      # Destroy the deployment/live/aws/conformance/ci env.
-      - name: Terragrunt destroy pre conformance test
-        uses: gruntwork-io/terragrunt-action@8c1d96b76d445fd2e41475a3f0b63dcd1d9cc077 # v3.4.1
-        with:
-          tofu_version: ${{ env.TOFU_VERSION }}
-          tg_version: ${{ env.TG_VERSION }}
-          tg_dir: ${{ env.TG_DIR }}
-          tg_command: "destroy"
-        env:
-          ECS_EXECUTION_ROLE: ${{ secrets.AWS_IAMROLE_ECS_EXECUTION }}
-          ECS_CONFORMANCE_TASK_ROLE: ${{ secrets.AWS_IAMROLE_ECS_CONFORMANCE_TASK }}
+      - name: fsck the log
+        run: >-
+          go run ./cmd/fsck
+          --monitoring_url="http://localhost:8333/tesseract-ci/"
+          --origin=ci-static-ct
+          --public_key="${CT_LOG_PUBLIC_KEY}"
+          --ui=false
+          --N=5
+
+      - name: Dump container logs on failure
+        if: ${{ failure() }}
+        run: docker compose -f ./cmd/tesseract/aws/ci/docker-compose.yml logs
+
+      - name: Stop Docker services
+        if: ${{ always() }}
+        run: docker compose -f ./cmd/tesseract/aws/ci/docker-compose.yml down -v
