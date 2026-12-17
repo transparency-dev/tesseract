@@ -637,8 +637,7 @@ func getRoots(ctx context.Context, opts *HandlerOptions, log *log, w http.Respon
 	enc := json.NewEncoder(w)
 	err := enc.Encode(jsonMap)
 	if err != nil {
-		slog.WarnContext(ctx, "get_roots failed", slog.String("origin", log.origin), slog.Any("error", err))
-		return http.StatusInternalServerError, nil, fmt.Errorf("get-roots failed with: %s", err)
+		return http.StatusInternalServerError, nil, fmt.Errorf("get-roots failed with: %w", err)
 	}
 
 	return http.StatusOK, nil, nil
