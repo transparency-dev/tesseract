@@ -266,7 +266,7 @@ it is expected to see errors when submitting a certificate chaining to a missing
 root. This is what the error would look like:
 
 ```text
-time=2026-12-01T11:57:05.122Z level=WARN msg="handler error" origin=test-static-ct name=AddPreChain error="failed to verify add-chain contents: failed to verify chain: chain: certificate 1: issuer is not a trust anchor: https://crt.sh/?sha256=..."
+time=2026-12-01T11:57:05.122Z level=DEBUG msg="client error" origin=test-static-ct name=AddPreChain status=400 error="failed to verify add-chain contents: failed to verify chain: chain: certificate 1: issuer is not a trust anchor: https://crt.sh/?sha256=..."
 ```
 
 <!-- TODO: add fsck instructions -->

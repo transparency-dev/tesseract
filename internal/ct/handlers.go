@@ -232,10 +232,10 @@ func (a appHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	statusCode, hattrs, err = a.serveHTTP(logCtx, w, r)
 	done = true
 	if err != nil {
-		if statusCode == http.StatusInternalServerError {
-			slog.ErrorContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+		if statusCode >= http.StatusInternalServerError {
+			slog.ErrorContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode), slog.Any("error", err))
 		} else {
-			slog.WarnContext(logCtx, "handler error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Any("error", err))
+			slog.DebugContext(logCtx, "client error", slog.String("origin", a.log.origin), slog.String("name", a.name), slog.Int("status", statusCode), slog.Any("error", err))
 		}
 		span.RecordError(err)
 
@@ -414,25 +414,20 @@ func parseBodyAsJSONChain(r *http.Request) (rfc6962.AddChainRequest, error) {
 	buf := getBuffer()
 	defer returnBuffer(buf)
 
-	ctx := r.Context()
 	if _, err := buf.ReadFrom(r.Body); err != nil {
 		if mbe, ok := err.(*http.MaxBytesError); ok {
-			slog.DebugContext(ctx, "Request body exceeds limit", slog.Int64("limit", mbe.Limit))
 			return rfc6962.AddChainRequest{}, fmt.Errorf("certificate chain exceeds %d-byte limit: %w", mbe.Limit, err)
 		}
-		slog.DebugContext(ctx, "Failed to read request body", slog.Any("error", err))
 		return rfc6962.AddChainRequest{}, err
 	}
 
 	var req rfc6962.AddChainRequest
 	if err := json.Unmarshal(buf.Bytes(), &req); err != nil {
-		slog.DebugContext(ctx, "Failed to parse request body", slog.Any("error", err))
 		return rfc6962.AddChainRequest{}, err
 	}
 
 	// The cert chain is not allowed to be empty. We'll defer other validation for later
 	if len(req.Chain) == 0 {
-		slog.DebugContext(ctx, "Request chain is empty", slog.String("body", buf.String()))
 		return rfc6962.AddChainRequest{}, errors.New("cert chain was empty")
 	}
 
