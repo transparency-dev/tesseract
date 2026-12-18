@@ -18,6 +18,10 @@ variable "logs" {
     cloudrun_region = optional(string)
     // Optional Cloud Run service name override (defaults to the log map key).
     cloudrun_service_name = optional(string)
+    // Whether to serve monitoring endpoints (/checkpoint, /tile/*, /issuer/*) via a Cloud CDN-backed GCS backend bucket.
+    enable_cdn = optional(bool, false)
+    // Optional GCS bucket name override if the bucket is not named [basename].[submission_host_suffix].
+    bucket_name = optional(string)
   }))
 
   validation {
