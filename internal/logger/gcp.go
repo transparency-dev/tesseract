@@ -192,6 +192,9 @@ func mapSeverity(l slog.Level) logging.Severity {
 
 // GCPReplaceAttr replaces slog attributes with attributes GCP understands.
 func GCPReplaceAttr(groups []string, a slog.Attr) slog.Attr {
+	if len(groups) != 0 {
+		return a
+	}
 	switch a.Key {
 	case slog.MessageKey:
 		a.Key = "message"
@@ -200,8 +203,11 @@ func GCPReplaceAttr(groups []string, a slog.Attr) slog.Attr {
 	case slog.SourceKey:
 		a.Key = "logging.googleapis.com/sourceLocation"
 	case slog.LevelKey:
+		level, ok := a.Value.Any().(slog.Level)
+		if !ok {
+			return a
+		}
 		a.Key = "severity"
-		level := a.Value.Any().(slog.Level)
 		switch {
 		case level >= slog.LevelError:
 			a.Value = slog.StringValue("ERROR")
