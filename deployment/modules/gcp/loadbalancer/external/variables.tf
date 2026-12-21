@@ -50,3 +50,34 @@ variable "enable_cloud_armor" {
   type        = bool
   default     = false
 }
+
+variable "certificate_mode" {
+  description = "Certificate management mode: \"classic\" (default, Compute Engine managed SSL certs), \"dual\" (provision Certificate Manager alongside classic certs for zero-downtime cutover), or \"certificate_manager\" (Certificate Manager only)."
+  type        = string
+  default     = "classic"
+
+  validation {
+    condition     = contains(["classic", "dual", "certificate_manager"], var.certificate_mode)
+    error_message = "certificate_mode must be \"classic\", \"dual\", or \"certificate_manager\"."
+  }
+}
+
+variable "attach_certificate_map" {
+  description = "When certificate_mode == \"dual\", attaches the Certificate Manager certificate map to the HTTPS proxy if true."
+  type        = bool
+  default     = false
+}
+
+variable "certificate_manager_dns_domains" {
+  description = "Parent domains authorized via Certificate Manager DNS authorization, each receiving a wildcard certificate covering the domain and *.domain. Uncovered hostnames fall back to load-balancer-authorized per-host certificates."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for d in var.certificate_manager_dns_domains :
+      can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", d))
+    ])
+    error_message = "Each entry in certificate_manager_dns_domains must be a lowercase non-wildcard FQDN."
+  }
+}
