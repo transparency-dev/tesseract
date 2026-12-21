@@ -18,6 +18,10 @@ variable "logs" {
     cloudrun_region = optional(string)
     // Optional Cloud Run service name override (defaults to the log map key).
     cloudrun_service_name = optional(string)
+    // Optional monitoring hostname served via a Cloud CDN-backed GCS backend bucket (/checkpoint, /tile/*, /issuer/*).
+    monitoring_host = optional(string)
+    // Optional GCS bucket name override if the bucket is not named [basename].[submission_host_suffix].
+    bucket_name = optional(string)
   }))
 
   validation {
@@ -42,6 +46,22 @@ variable "logs" {
       )
     ])
     error_message = "Cloud Run backend service name and Serverless NEG name must each be at most 63 characters."
+  }
+
+  validation {
+    condition = alltrue([
+      for name, v in var.logs : v.monitoring_host == null || (
+        can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", v.monitoring_host)) &&
+        !contains([for n, l in var.logs : "${n}.${l.submission_host_suffix}"], v.monitoring_host) &&
+        length("${name}-bucket-backend") <= 63 &&
+        length("${name}-monitoring-path-matcher") <= 63 &&
+        length("${name}-mon-cert-") + 8 <= 63
+      )
+      ]) && (
+      length([for v in var.logs : v.monitoring_host if v.monitoring_host != null]) ==
+      length(distinct([for v in var.logs : v.monitoring_host if v.monitoring_host != null]))
+    )
+    error_message = "Each monitoring_host must be a unique lowercase FQDN distinct from all submission hostnames, and derived resource names must be at most 63 characters."
   }
 }
 
