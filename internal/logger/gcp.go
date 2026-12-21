@@ -73,9 +73,13 @@ func (h *Enricher) WithGroup(g string) slog.Handler {
 	return &Enricher{h.delegate.WithGroup(g), h.projectID}
 }
 
+type entryLogger interface {
+	Log(logging.Entry)
+}
+
 // Exporter logs record to GCP Cloud Logging API.
 type Exporter struct {
-	logger *logging.Logger
+	logger entryLogger
 	level  slog.Level
 	goas   []groupOrAttrs
 }
@@ -91,7 +95,7 @@ func (h *Exporter) Enabled(_ context.Context, lvl slog.Level) bool {
 }
 
 // Handle converts a record to a Cloud Logging entry, and logs it.
-func (h *Exporter) Handle(ctx context.Context, r slog.Record) error {
+func (h *Exporter) Handle(_ context.Context, r slog.Record) error {
 	payload := make(map[string]any)
 	payload["message"] = r.Message
 
@@ -106,7 +110,7 @@ func (h *Exporter) Handle(ctx context.Context, r slog.Record) error {
 		} else {
 			// Add attributes to the current level
 			for _, a := range goa.attrs {
-				target[a.Key] = a.Value.Any()
+				appendAttr(target, a)
 			}
 		}
 	}
@@ -126,23 +130,48 @@ func (h *Exporter) Handle(ctx context.Context, r slog.Record) error {
 			entry.SpanID = a.Value.String()
 		case "logging.googleapis.com/trace_sampled":
 			entry.TraceSampled = a.Value.Bool()
-		// Skip adding level and time to the JSON body because they are already
-		// in the entry.
-		case slog.LevelKey, slog.TimeKey:
 		default:
-			v := a.Value.Any()
-			// Map types to something JSON serialisable.
-			if err, ok := v.(error); ok {
-				target[a.Key] = err.Error()
-			} else {
-				target[a.Key] = v
-			}
+			appendAttr(target, a)
 		}
 		return true
 	})
 
 	h.logger.Log(entry)
 	return nil
+}
+
+// appendAttr resolves a and inserts it into target, formatting errors as
+// strings and recursively expanding nested or inline slog groups.
+func appendAttr(target map[string]any, a slog.Attr) {
+	a.Value = a.Value.Resolve()
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		attrs := a.Value.Group()
+		if len(attrs) == 0 {
+			return
+		}
+		// Inline empty-key groups into target; allocate a child map for named groups.
+		dest := target
+		if a.Key != "" {
+			dest = make(map[string]any, len(attrs))
+		}
+		for _, ga := range attrs {
+			appendAttr(dest, ga)
+		}
+		// Only attach named groups that produced at least one non-empty attribute.
+		if a.Key != "" && len(dest) > 0 {
+			target[a.Key] = dest
+		}
+		return
+	}
+	v := a.Value.Any()
+	// Map types to something JSON serialisable.
+	if err, ok := v.(error); ok {
+		v = err.Error()
+	}
+	target[a.Key] = v
 }
 
 type groupOrAttrs struct {
