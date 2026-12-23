@@ -469,7 +469,7 @@ func initLogging(ctx context.Context) {
 		}
 		logFlushers = append(logFlushers, func() {
 			if err := loggingClient.Close(); err != nil {
-				slog.ErrorContext(ctx, "Failed to close Cloud Logging client", slog.Any("error", err))
+				fmt.Fprintf(os.Stderr, "Failed to close Cloud Logging client: %v\n", err)
 			}
 		})
 		loggingHandlers = append(loggingHandlers, logger.NewExporter(loggingClient.Logger("tesseract"), slog.Level(*slogLevel)))
