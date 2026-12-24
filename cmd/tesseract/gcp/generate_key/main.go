@@ -15,6 +15,10 @@
 // generate_key is a tool for generating an ECDSA key pair and storing it
 // in GCP Secret Manager. This tool is intended to be used for creating
 // signing keys for TesseraCT static CT logs.
+//
+// For log keys, both Secret Manager secrets are annotated with
+// public_key_der_base64 and log_id so metadata tooling can read the public key
+// via roles/secretmanager.viewer without accessing secret payloads.
 package main
 
 import (
@@ -31,12 +35,16 @@ import (
 
 	secretmanager "cloud.google.com/go/secretmanager/apiv1"
 	"cloud.google.com/go/secretmanager/apiv1/secretmanagerpb"
+	"github.com/transparency-dev/tesseract/metadata"
 	"golang.org/x/mod/sumdb/note"
 )
 
 const (
 	kuLog     = "log"
 	kuWitness = "witness"
+
+	annotationPublicKey = "public_key_der_base64"
+	annotationLogID     = "log_id"
 )
 
 var (
@@ -68,25 +76,44 @@ func main() {
 	}()
 
 	var sec, pub string
+	var annotations map[string]string
 
 	switch ku := strings.ToLower(*keyUsage); ku {
 	case kuLog:
-		sec, pub = genECDSAKeypairPEM()
+		var pubDER []byte
+		sec, pub, pubDER = genECDSAKeypairPEM()
+		if annotations, err = keyAnnotations(pubDER); err != nil {
+			exit("Failed to build key annotations: %v", err)
+		}
 	case kuWitness:
 		sec, pub = genEd25519KeypairNote()
 	}
 
 	pubKName := fmt.Sprintf("%s-%s-public", resourceFromOrigin(*origin), *keyUsage)
-	if err := createSecret(ctx, *projectID, client, pubKName, pub); err != nil {
+	if err := createSecret(ctx, *projectID, client, pubKName, pub, annotations); err != nil {
 		exit("Failed to create secret %q: %v", pubKName, err)
 	}
 	secKName := fmt.Sprintf("%s-%s-secret", resourceFromOrigin(*origin), *keyUsage)
-	if err := createSecret(ctx, *projectID, client, secKName, sec); err != nil {
+	if err := createSecret(ctx, *projectID, client, secKName, sec, annotations); err != nil {
 		exit("Failed to create secret %q: %v", secKName, err)
 	}
 
 	// All done!
 	fmt.Printf("Created new %s keypair:\n  Secret name: %s\n  Public name: %v\n\nPublic Key:\n%s\n", *keyUsage, secKName, pubKName, pub)
+	if len(annotations) > 0 {
+		fmt.Printf("Annotations:\n  %s: %s\n  %s: %s\n", annotationPublicKey, annotations[annotationPublicKey], annotationLogID, annotations[annotationLogID])
+	}
+}
+
+func keyAnnotations(pubDER []byte) (map[string]string, error) {
+	pubB64, logID, err := metadata.KeyFromDER(pubDER)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		annotationPublicKey: pubB64,
+		annotationLogID:     logID,
+	}, nil
 }
 
 // resourceFromOrigin attempts to derive a safe GCP resource name from the provided origin string.
@@ -102,7 +129,7 @@ func resourceFromOrigin(o string) string {
 	}, o)
 }
 
-func createSecret(ctx context.Context, projectID string, client *secretmanager.Client, name string, value string) error {
+func createSecret(ctx context.Context, projectID string, client *secretmanager.Client, name, value string, annotations map[string]string) error {
 	createSecretReq := &secretmanagerpb.CreateSecretRequest{
 		Parent:   fmt.Sprintf("projects/%s", projectID),
 		SecretId: name,
@@ -112,6 +139,7 @@ func createSecret(ctx context.Context, projectID string, client *secretmanager.C
 					Automatic: &secretmanagerpb.Replication_Automatic{},
 				},
 			},
+			Annotations: annotations,
 		},
 	}
 	secret, err := client.CreateSecret(ctx, createSecretReq)
@@ -130,8 +158,9 @@ func createSecret(ctx context.Context, projectID string, client *secretmanager.C
 }
 
 // genECDSAKeypairPEM generates an ECDSA key pair and returns PEM representations of
-// the private and public keys encoded as ECPrivateKey and PKIX Public Key respectively.
-func genECDSAKeypairPEM() (string, string) {
+// the private and public keys encoded as ECPrivateKey and PKIX Public Key respectively,
+// along with the DER-encoded PKIX public key.
+func genECDSAKeypairPEM() (string, string, []byte) {
 	secK, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		exit("Failed to generate key pair: %v", err)
@@ -150,7 +179,7 @@ func genECDSAKeypairPEM() (string, string) {
 	}
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubPKIX})
 
-	return string(secPEM), string(pubPEM)
+	return string(secPEM), string(pubPEM), pubPKIX
 }
 
 // genEd25519KeypairNote generates an Ed25519 key pair and returns note vkey representations of
