@@ -20,6 +20,9 @@ locals {
   cloudrun_logs = {
     for name, v in var.logs : name => v if contains(["dual", "cloudrun"], v.backend_type)
   }
+  monitoring_logs = {
+    for name, v in var.logs : name => v if v.monitoring_host != null
+  }
 }
 
 module "gce-lb-http" {
@@ -31,7 +34,10 @@ module "gce-lb-http" {
   ssl                   = true
   // Use a single certificate per domain.
   // Do not use `managed_ssl_certificate_domains`, updating the certificate leads to downtime.
-  ssl_certificates = [for cert in google_compute_managed_ssl_certificate.log_certs : cert.id]
+  ssl_certificates = concat(
+    [for cert in google_compute_managed_ssl_certificate.log_certs : cert.id],
+    [for cert in google_compute_managed_ssl_certificate.monitoring_certs : cert.id],
+  )
 
 
   // Firewalls are defined externally.
@@ -145,6 +151,28 @@ resource "google_cloud_run_v2_service_iam_member" "cloudrun_public_invoker" {
   }
 }
 
+// LB wrapper pointing at the existing GCS bucket; creating/destroying it does not touch the bucket or its objects.
+resource "google_compute_backend_bucket" "log_buckets" {
+  for_each = local.monitoring_logs
+
+  name        = "${each.key}-bucket-backend"
+  project     = var.project_id
+  description = "Backend bucket for ${each.key} monitoring endpoints"
+  bucket_name = coalesce(each.value.bucket_name, "${each.key}.${each.value.submission_host_suffix}")
+  enable_cdn  = true
+
+  cdn_policy {
+    cache_mode = "USE_ORIGIN_HEADERS"
+    // Explicit because hashicorp/google 6.50.0 otherwise sends false, overriding GCP's default of true.
+    request_coalescing = true
+  }
+
+  // Ensures url_map updates before backend deletion on opt-out, avoiding resourceInUseByAnotherResource.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 resource "google_compute_url_map" "url_map" {
   name        = "tesseract-url-map"
   description = "URL map of static-ct-staging logs"
@@ -163,6 +191,15 @@ resource "google_compute_url_map" "url_map" {
     content {
       hosts        = ["${log.key}.${log.value.submission_host_suffix}"]
       path_matcher = "${log.key}-path-matcher"
+    }
+  }
+
+  dynamic "host_rule" {
+    for_each = local.monitoring_logs
+    iterator = log
+    content {
+      hosts        = [log.value.monitoring_host]
+      path_matcher = "${log.key}-monitoring-path-matcher"
     }
   }
 
@@ -194,6 +231,41 @@ resource "google_compute_url_map" "url_map" {
           : module.gce-lb-http.backend_services["${log.key}-backend"].self_link
         )
       }
+    }
+  }
+
+  dynamic "path_matcher" {
+    for_each = local.monitoring_logs
+    iterator = log
+
+    content {
+      name = "${log.key}-monitoring-path-matcher"
+
+      // path_matcher requires a default action; matches the submission path_matcher above.
+      default_url_redirect {
+        host_redirect          = "transparency.dev"
+        path_redirect          = "/"
+        https_redirect         = true
+        redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"
+        strip_query            = true
+      }
+
+      path_rule {
+        paths = [
+          "/checkpoint",
+          "/tile/*",
+          "/issuer/*",
+        ]
+        service = google_compute_backend_bucket.log_buckets[log.key].self_link
+      }
+    }
+  }
+
+  // Precondition rather than variable validation so it can reference local.monitoring_logs on Terraform < 1.9.
+  lifecycle {
+    precondition {
+      condition     = length(var.logs) + length(local.monitoring_logs) <= 15
+      error_message = "Classic TargetHttpsProxy supports at most 15 SSL certificates (submission + monitoring)."
     }
   }
 }
@@ -239,5 +311,31 @@ resource "google_compute_managed_ssl_certificate" "log_certs" {
       each.value.submission_host_suffix,
       "${each.key}.${each.value.submission_host_suffix}"
     ]
+  }
+}
+
+// Managed cert domains are immutable, so create_before_destroy needs a new name when monitoring_host changes.
+resource "random_id" "monitoring_suffix" {
+  for_each    = local.monitoring_logs
+  byte_length = 4
+
+  keepers = {
+    monitoring_host = each.value.monitoring_host
+  }
+}
+
+// Kept separate from log_certs so adding/renaming monitoring_host never replaces the active submission cert.
+resource "google_compute_managed_ssl_certificate" "monitoring_certs" {
+  for_each = local.monitoring_logs
+
+  name    = "${each.key}-mon-cert-${random_id.monitoring_suffix[each.key].hex}"
+  project = var.project_id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  managed {
+    domains = [each.value.monitoring_host]
   }
 }
