@@ -50,3 +50,34 @@ variable "enable_cloud_armor" {
   type        = bool
   default     = false
 }
+
+variable "certificate_mode" {
+  description = "Certificate management mode: \"classic\" (default, Compute Engine managed SSL certs), \"dual\" (provision Certificate Manager alongside classic certs), or \"certificate_manager\" (Certificate Manager only). Existing deployments must migrate via \"dual\" (attach_certificate_map = false, then true, then \"certificate_manager\") because hashicorp/google 6.50.0 calls setSslCertificates before setCertificateMap."
+  type        = string
+  default     = "classic"
+
+  validation {
+    condition     = contains(["classic", "dual", "certificate_manager"], var.certificate_mode)
+    error_message = "certificate_mode must be \"classic\", \"dual\", or \"certificate_manager\"."
+  }
+}
+
+variable "attach_certificate_map" {
+  description = "When certificate_mode == \"dual\", attaches the Certificate Manager certificate map to the HTTPS proxy if true. For zero-downtime cutover, verify DNS-authorized certs are ACTIVE and certificate_manager_lb_authorized_hosts is empty first (LB-authorized certs only provision after attachment)."
+  type        = bool
+  default     = false
+}
+
+variable "certificate_manager_dns_domains" {
+  description = "Parent domains authorized via Certificate Manager DNS authorization, each receiving a wildcard certificate covering the domain and *.domain. Uncovered hostnames fall back to load-balancer-authorized per-host certificates."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for d in var.certificate_manager_dns_domains :
+      can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", d))
+    ])
+    error_message = "Each entry in certificate_manager_dns_domains must be a lowercase non-wildcard FQDN."
+  }
+}

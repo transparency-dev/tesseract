@@ -20,6 +20,41 @@ locals {
   cloudrun_logs = {
     for name, v in var.logs : name => v if contains(["dual", "cloudrun"], v.backend_type)
   }
+
+  create_classic_certs    = contains(["classic", "dual"], var.certificate_mode)
+  create_cert_manager     = contains(["dual", "certificate_manager"], var.certificate_mode)
+  attach_cert_manager_map = var.certificate_mode == "certificate_manager" || (var.certificate_mode == "dual" && var.attach_certificate_map)
+  cm_dns_domains          = local.create_cert_manager ? var.certificate_manager_dns_domains : toset([])
+
+  // Includes submission_host_suffix apex to match classic log_certs coverage.
+  cm_all_hosts = local.create_cert_manager ? toset(distinct(concat(
+    [for _, v in var.logs : v.submission_host_suffix],
+    [for name, v in var.logs : "${name}.${v.submission_host_suffix}"],
+  ))) : toset([])
+
+  // Wildcard *.d only matches single-label subdomains (not a.b.d); uncovered hosts fall back to LB auth.
+  cm_uncovered_hosts = toset([
+    for host in local.cm_all_hosts : host if !anytrue([
+      for d in local.cm_dns_domains :
+      host == d || (endswith(host, ".${d}") && length(split(".", trimsuffix(host, ".${d}"))) == 1)
+    ])
+  ])
+
+  // Certificate Manager names forbid dots and cap at 64 chars (<=5-char prefix + <=48 + "-" + 8-char hash <= 62).
+  cm_dns_domain_slugs = {
+    for d in local.cm_dns_domains :
+    d => "${trim(substr(replace(d, "/[^a-z0-9-]/", "-"), 0, 48), "-")}-${substr(sha256(d), 0, 8)}"
+  }
+  cm_host_slugs = {
+    for h in local.cm_uncovered_hosts :
+    h => "${trim(substr(replace(lower(h), "/[^a-z0-9-]/", "-"), 0, 48), "-")}-${substr(sha256(lower(h)), 0, 8)}"
+  }
+
+  // Sorted so the PRIMARY fallback entry picks a deterministic cert across applies.
+  cm_all_cert_ids = concat(
+    [for d in sort(tolist(local.cm_dns_domains)) : google_certificate_manager_certificate.wildcard_certs[d].id],
+    [for h in sort(tolist(local.cm_uncovered_hosts)) : google_certificate_manager_certificate.host_certs[h].id],
+  )
 }
 
 module "gce-lb-http" {
@@ -29,9 +64,11 @@ module "gce-lb-http" {
   project               = var.project_id
   load_balancing_scheme = "EXTERNAL"
   ssl                   = true
-  // Use a single certificate per domain.
+  // Use a single certificate per domain in classic mode, or a Certificate Manager map.
   // Do not use `managed_ssl_certificate_domains`, updating the certificate leads to downtime.
   ssl_certificates = [for cert in google_compute_managed_ssl_certificate.log_certs : cert.id]
+  // lb-http prepends //certificatemanager.googleapis.com/. In dual mode both coexist; the map takes precedence.
+  certificate_map = local.attach_cert_manager_map ? google_certificate_manager_certificate_map.this[0].id : null
 
 
   // Firewalls are defined externally.
@@ -196,6 +233,24 @@ resource "google_compute_url_map" "url_map" {
       }
     }
   }
+
+  // Preconditions rather than variable validation so cross-variable checks work on Terraform < 1.9.
+  lifecycle {
+    precondition {
+      condition     = var.certificate_mode != "classic" || !var.attach_certificate_map
+      error_message = "attach_certificate_map cannot be true when certificate_mode is \"classic\"."
+    }
+
+    precondition {
+      condition     = var.certificate_mode != "classic" || length(var.certificate_manager_dns_domains) == 0
+      error_message = "certificate_manager_dns_domains can only be set when certificate_mode is \"dual\" or \"certificate_manager\"."
+    }
+
+    precondition {
+      condition     = var.certificate_mode == "certificate_manager" || length(var.logs) <= 15
+      error_message = "Classic TargetHttpsProxy supports at most 15 SSL certificates; migrate to certificate_mode = \"certificate_manager\" when exceeding 15 certificates."
+    }
+  }
 }
 
 module "cloud_armor" {
@@ -213,7 +268,7 @@ module "cloud_armor" {
 }
 
 resource "random_id" "suffix" {
-  for_each    = var.logs
+  for_each    = local.create_classic_certs ? var.logs : {}
   byte_length = 4
 
   // Keep exact keys (including region for Cloud Run logs) to avoid rotating managed SSL certificates.
@@ -226,7 +281,7 @@ resource "random_id" "suffix" {
 }
 
 resource "google_compute_managed_ssl_certificate" "log_certs" {
-  for_each = var.logs
+  for_each = local.create_classic_certs ? var.logs : {}
 
   name = "${each.key}-cert-${random_id.suffix[each.key].hex}"
 
@@ -240,4 +295,116 @@ resource "google_compute_managed_ssl_certificate" "log_certs" {
       "${each.key}.${each.value.submission_host_suffix}"
     ]
   }
+}
+
+resource "google_certificate_manager_dns_authorization" "this" {
+  for_each = local.cm_dns_domains
+
+  name     = "dns-${local.cm_dns_domain_slugs[each.key]}"
+  project  = var.project_id
+  location = "global"
+  // Project-scoped _acme-challenge_<hash> CNAME avoids collisions across projects sharing a DNS zone.
+  type        = "PER_PROJECT_RECORD"
+  domain      = each.key
+  description = "DNS authorization for ${each.key} and *.${each.key}"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_certificate_manager_certificate" "wildcard_certs" {
+  for_each = local.cm_dns_domains
+
+  name        = "wc-${local.cm_dns_domain_slugs[each.key]}"
+  project     = var.project_id
+  description = "Wildcard certificate for ${each.key}"
+  scope       = "DEFAULT"
+
+  managed {
+    domains = [
+      each.key,
+      "*.${each.key}",
+    ]
+    dns_authorizations = [
+      google_certificate_manager_dns_authorization.this[each.key].id,
+    ]
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+// Omitting dns_authorizations uses LB auth, which only provisions after the map is attached to the proxy.
+resource "google_certificate_manager_certificate" "host_certs" {
+  for_each = local.cm_uncovered_hosts
+
+  name        = "host-${local.cm_host_slugs[each.key]}"
+  project     = var.project_id
+  description = "Certificate for ${each.key}"
+  scope       = "DEFAULT"
+
+  managed {
+    domains = [each.key]
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "google_certificate_manager_certificate_map" "this" {
+  count = local.create_cert_manager ? 1 : 0
+
+  name        = "tesseract-cert-map"
+  project     = var.project_id
+  description = "Certificate map for TesseraCT external load balancer"
+
+  // Detach from the HTTPS proxy before deleting the map when disabling Certificate Manager.
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+// Certificate Manager requires separate map entries for the apex (d) and wildcard (*.d).
+resource "google_certificate_manager_certificate_map_entry" "wildcard_apex" {
+  for_each = local.cm_dns_domains
+
+  name         = "apex-${local.cm_dns_domain_slugs[each.key]}"
+  project      = var.project_id
+  map          = google_certificate_manager_certificate_map.this[0].name
+  hostname     = each.key
+  certificates = [google_certificate_manager_certificate.wildcard_certs[each.key].id]
+}
+
+resource "google_certificate_manager_certificate_map_entry" "wildcard" {
+  for_each = local.cm_dns_domains
+
+  name         = "wild-${local.cm_dns_domain_slugs[each.key]}"
+  project      = var.project_id
+  map          = google_certificate_manager_certificate_map.this[0].name
+  hostname     = "*.${each.key}"
+  certificates = [google_certificate_manager_certificate.wildcard_certs[each.key].id]
+}
+
+resource "google_certificate_manager_certificate_map_entry" "hosts" {
+  for_each = local.cm_uncovered_hosts
+
+  name         = "he-${local.cm_host_slugs[each.key]}"
+  project      = var.project_id
+  map          = google_certificate_manager_certificate_map.this[0].name
+  hostname     = each.key
+  certificates = [google_certificate_manager_certificate.host_certs[each.key].id]
+}
+
+// Fallback cert served when a client sends no SNI or an unmatched hostname.
+resource "google_certificate_manager_certificate_map_entry" "primary" {
+  count = local.create_cert_manager && length(local.cm_all_cert_ids) > 0 ? 1 : 0
+
+  name         = "primary"
+  project      = var.project_id
+  map          = google_certificate_manager_certificate_map.this[0].name
+  matcher      = "PRIMARY"
+  certificates = [local.cm_all_cert_ids[0]]
 }
